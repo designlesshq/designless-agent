@@ -160,10 +160,16 @@ pub fn work_of(sessions: &[J], me: &Me) -> Vec<(String, Work)> {
             // for this session, every kind together, and that count is the
             // work; the newest number is read as above, so a note another
             // session took moves nothing here. None of it is this session's
-            // when the count is nothing.
+            // when the count is nothing. The notes open to it keep their own
+            // count inside that total, as on any row, so a note that opens to
+            // it as its edit is taken is news at the same total.
+            let notes = probe::notes_for(s, me);
             let w = match probe::held_for(s, me) {
-                Some(takeable) => Work { untaken: takeable, notes: 0.0, seq },
-                None => Work { untaken, notes: probe::notes_for(s, me), seq },
+                Some(takeable) => {
+                    let notes = notes.min(takeable);
+                    Work { untaken: takeable - notes, notes, seq }
+                }
+                None => Work { untaken, notes, seq },
             };
             // NaN counts as nothing.
             if (w.untaken + w.notes).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
@@ -776,7 +782,7 @@ mod tests {
         assert_eq!(step(&held, &as_session(Some(ME)), &cwd(), T).0, Voice::Silent);
         let (v, st) = step(&held, &as_session(Some(MAKER)), &cwd(), T);
         assert!(wake(&v).is_some_and(|l| l.contains("1 edit(s) are waiting")), "{v:?}");
-        assert_eq!(st.seen, vec![("a".into(), Work { untaken: 2.0, notes: 0.0, seq: Some(9.0) })]);
+        assert_eq!(st.seen, vec![("a".into(), Work { untaken: 1.0, notes: 1.0, seq: Some(9.0) })], "the hold's two: its edit, and its note counted as a note");
     }
 
     #[test]
@@ -804,6 +810,25 @@ mod tests {
             r
         }).collect())));
         assert!(wake(&step(&both, &st, &cwd(), T + 2.0 * MIN).0).is_some(), "a newer note for it");
+    }
+
+    #[test]
+    fn a_note_that_opens_to_a_member_is_news_when_its_edit_was_taken_at_the_same_count() {
+        // This member's edit 10 waits; note 9 is held for the other member.
+        let row = |edits: u32, edit_seq: &str, note: &str| {
+            sessions(&format!(
+                r#"[{{"session_id":"a","title":"Deck","n_artefact":{edits},"n_undelivered":{edits},"latest_seq":10,"n_value_artefact":{edits},"n_value_undelivered":{edits},"latest_value_seq":10,"latest_edit_seq":{edit_seq},"requests":[],"n_annotation":1,"notes":[{{"seq":9,{note},"declined_by":[]}}],"hold":{{"state":"held","may_take":false,"n_waiting":2,"n_takeable":0,"n_takeable_for":{{"{MAKER}":1,"{ME}":1}},"n_takeable_others":0}}}}]"#
+            ))
+        };
+        let leased = format!(r#""offered_to":"{MAKER}","offered_until":"2999-01-01T00:00:00.000Z""#);
+        let (v, st) = step(&row(1, "10", &leased), &as_session(Some(ME)), &cwd(), T);
+        assert!(wake(&v).is_some_and(|l| l.contains("1 edit(s) are waiting")), "{v:?}");
+        // It takes the edit; the other member's lease on the note ends. Still
+        // one piece of work for it, the newest number no newer: the note is news.
+        let opened = row(0, "null", r#""offered_to":null,"offered_until":null"#);
+        let (v, st) = step(&opened, &st, &cwd(), T + MIN);
+        assert!(wake(&v).is_some(), "a note now open to it: {v:?}");
+        assert_eq!(step(&opened, &st, &cwd(), T + 2.0 * MIN).0, Voice::Silent, "once");
     }
 
     /// A held document with a value edit (12) beside a request (11) the
