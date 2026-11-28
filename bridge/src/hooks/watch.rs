@@ -806,6 +806,38 @@ mod tests {
         assert!(wake(&step(&both, &st, &cwd(), T + 2.0 * MIN).0).is_some(), "a newer note for it");
     }
 
+    /// A held document with a value edit (12) beside a request (11) the
+    /// maker declined; `declined` is the request's declined_by as the server
+    /// sends it, or None for a server that does not say.
+    fn declined_doc(declined: Option<&str>) -> Probe {
+        let by = declined.map(|d| format!(r#","declined_by":{d}"#)).unwrap_or_default();
+        sessions(&format!(
+            r#"[{{"session_id":"a","title":"Deck","n_artefact":2,"n_undelivered":2,"latest_seq":12,"n_value_artefact":1,"n_value_undelivered":1,"latest_value_seq":12,"latest_edit_seq":12,"n_annotation":0,"notes":[],"requests":[{{"seq":11,"kind":"fit_slide","offered_to":null,"offered_until":null{by}}}],"hold":{{"state":"held","may_take":false,"n_waiting":2,"n_takeable":0,"n_takeable_for":{{"{MAKER}":1,"{ME}":2}},"n_takeable_others":0}}}}]"#
+        ))
+    }
+
+    #[test]
+    fn a_member_that_declined_a_request_is_told_of_the_new_edit_only() {
+        let p = declined_doc(Some(&format!(r#"["{MAKER}"]"#)));
+        let (v, st) = step(&p, &as_session(Some(MAKER)), &cwd(), T);
+        let line = wake(&v).unwrap_or_else(|| panic!("{v:?}"));
+        assert!(line.contains("1 edit(s) are waiting"), "{line}");
+        assert!(!line.contains("request(s)"), "the declined request is not its to claim: {line}");
+        assert_eq!(step(&p, &st, &cwd(), T + MIN).0, Voice::Silent, "once");
+        // The other member that did not decline it is still offered the request.
+        let line = wake(&step(&p, &as_session(Some(ME)), &cwd(), T).0).map(str::to_string).unwrap();
+        assert!(line.contains("1 request(s) on \"Deck\" are for this session"), "{line}");
+        assert!(line.contains("1 edit(s) are waiting"), "{line}");
+    }
+
+    #[test]
+    fn a_request_that_does_not_say_who_declined_it_is_read_as_today() {
+        for declined in [None, Some("[]"), Some("null"), Some(r#""x""#)] {
+            let line = wake(&step(&declined_doc(declined), &as_session(Some(MAKER)), &cwd(), T).0).map(str::to_string);
+            assert!(line.as_deref().is_some_and(|l| l.contains("1 request(s)") && l.contains("1 edit(s) are waiting")), "{declined:?}: {line:?}");
+        }
+    }
+
     #[test]
     fn a_hold_the_server_could_not_read_wakes_nobody_and_a_hold_without_counts_is_read_as_before() {
         // unknown: the server says the work is held for every caller until its next read.
