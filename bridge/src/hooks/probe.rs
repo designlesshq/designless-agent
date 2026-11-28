@@ -696,7 +696,11 @@ pub fn pending_requests(row: &J) -> Option<&[J]> {
 /// no name has only the first two. A window this copy cannot read holds
 /// nothing back: the server still refuses a claim made too early, and reading
 /// it as open is what every copy did before requests were held at all.
+/// A request this session declined is never open to it, as with a note.
 pub fn open_to(request: &J, me: &Me) -> bool {
+    if declined_by_me(request, me) {
+        return false;
+    }
     let until = js::get(Some(request), "offered_until");
     if js::nullish(until) {
         return true;
@@ -721,7 +725,7 @@ const NOTE_WALK_GRACE_MS: f64 = 45_000.0;
 /// holds a note longer, whatever time a copy says the walk ends.
 const NOTE_WALK_MS: f64 = 180_000.0;
 
-/// Has this session declined this note? A note an agent read and said it
+/// Has this session declined this note or request? One an agent read and said it
 /// would not act on is never that session's again, whatever its offer says,
 /// and every other session reads it as before. A server that does not say
 /// who declined it reads as nobody.
