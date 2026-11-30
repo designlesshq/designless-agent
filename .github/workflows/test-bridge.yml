@@ -12,9 +12,6 @@ name: Test bridge
 
 on:
   pull_request:
-    paths:
-      - 'bridge/**'
-      - '.github/workflows/test-bridge.yml'
   merge_group:
   push:
     branches: [main]
@@ -22,7 +19,49 @@ on:
       - 'bridge/**'
 
 jobs:
+  # Whether this change touches what the jobs below test. The scope used to be
+  # an on.pull_request.paths filter, so a PR outside it got no check at all and
+  # the check could not be required. Now the workflow runs on every PR and in
+  # the merge queue, this job reads the change, and the test jobs run only when
+  # it touches a path below (a path ending in /** covers everything under it).
+  changes:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.diff.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          WATCHED: |
+            bridge/**
+            .github/workflows/test-bridge.yml
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-only "$BASE...$HEAD")
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            while IFS= read -r p; do
+              [ -n "$p" ] || continue
+              case "$p" in
+                */\*\*) [[ "$f" == "${p%/\*\*}"/* ]] && { echo "Changed: $f"; echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; } ;;
+                *) [ "$f" = "$p" ] && { echo "Changed: $f"; echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; } ;;
+              esac
+            done <<< "$WATCHED"
+          done <<< "$changed"
+          echo "Nothing these tests cover changed."
+          echo "run=false" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
+    # On a PR or in the merge queue, only when the change touches a WATCHED path;
+    # on a push to main, always.
+    if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.run == 'true') }}
     # ubuntu, deliberately. The release path is macOS-arm64-only because that is
     # where the binary ships, but nothing under test here is platform-specific —
     # frame parsing, error mapping and the hook logic — and a cheap runner that always has
@@ -57,9 +96,41 @@ jobs:
   # THIRD-PARTY-LICENSES.md, so copyleft creep or a known vulnerability fails a
   # pull request instead of surfacing in someone's procurement review.
   deny:
+    needs: changes
+    # On a PR or in the merge queue, only when the change touches a WATCHED path;
+    # on a push to main, always.
+    if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.run == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: bridge/Cargo.toml
+
+  # The check branch protection requires. It always reports: it passes when every
+  # test job passed, or when the change touches nothing they cover. Anything else
+  # fails it: a test job failing or cancelled, or the changes job failing.
+  bridge-passed:
+    needs: [changes, test, deny]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          RUN: ${{ needs.changes.outputs.run }}
+          R_TEST: ${{ needs.test.result }}
+          R_DENY: ${{ needs.deny.result }}
+        run: |
+          results=("$R_TEST" "$R_DENY")
+          echo "changes=$CHANGES run=$RUN jobs=${results[*]}"
+          ok=true; skipped=true
+          for r in "${results[@]}"; do
+            [ "$r" = success ] || ok=false
+            [ "$r" = skipped ] || skipped=false
+          done
+          if $ok; then exit 0; fi
+          if [ "$CHANGES" = success ] && [ "$RUN" = false ] && $skipped; then
+            echo "Nothing these tests cover changed; they had nothing to judge."; exit 0
+          fi
+          echo "::error::a test job did not pass (${results[*]})"; exit 1

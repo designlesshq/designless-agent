@@ -22,6 +22,9 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  # The merge queue checks the combined change before it reaches main; without
+  # this trigger a required check never reports there.
+  merge_group:
   workflow_dispatch:
 
 jobs:
