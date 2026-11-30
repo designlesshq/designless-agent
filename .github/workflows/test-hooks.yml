@@ -56,8 +56,7 @@ jobs:
             .github/workflows/test-hooks.yml
         run: |
           set -euo pipefail
-          changed=$(git diff --name-only --no-renames "$BASE...$HEAD")
-          while IFS= read -r f; do
+          while IFS= read -r -d '' f; do
             [ -n "$f" ] || continue
             while IFS= read -r p; do
               [ -n "$p" ] || continue
@@ -66,7 +65,7 @@ jobs:
                 *) [ "$f" = "$p" ] && { echo "Changed: $f"; echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; } ;;
               esac
             done <<< "$WATCHED"
-          done <<< "$changed"
+          done < <(git diff -z --name-only --no-renames "$BASE...$HEAD")
           echo "Nothing these tests cover changed."
           echo "run=false" >> "$GITHUB_OUTPUT"
 
