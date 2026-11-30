@@ -56,6 +56,9 @@ jobs:
             .github/workflows/test-hooks.yml
         run: |
           set -euo pipefail
+          # Written to a file first, so a failing git diff fails this step
+          # instead of reading as "nothing changed".
+          git diff -z --name-only --no-renames "$BASE...$HEAD" > "$RUNNER_TEMP/changed"
           while IFS= read -r -d '' f; do
             [ -n "$f" ] || continue
             while IFS= read -r p; do
@@ -65,7 +68,7 @@ jobs:
                 *) [ "$f" = "$p" ] && { echo "Changed: $f"; echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; } ;;
               esac
             done <<< "$WATCHED"
-          done < <(git diff -z --name-only --no-renames "$BASE...$HEAD")
+          done < "$RUNNER_TEMP/changed"
           echo "Nothing these tests cover changed."
           echo "run=false" >> "$GITHUB_OUTPUT"
 
