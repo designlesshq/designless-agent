@@ -126,6 +126,7 @@ jobs:
         run: |
           results=("$R_TEST" "$R_DENY")
           echo "changes=$CHANGES run=$RUN jobs=${results[*]}"
+          case "$CHANGES" in failure|cancelled) echo "::error::the change check itself did not pass ($CHANGES)"; exit 1 ;; esac
           ok=true; skipped=true
           for r in "${results[@]}"; do
             [ "$r" = success ] || ok=false
