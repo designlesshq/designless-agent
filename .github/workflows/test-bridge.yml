@@ -43,7 +43,7 @@ jobs:
             .github/workflows/test-bridge.yml
         run: |
           set -euo pipefail
-          changed=$(git diff --name-only "$BASE...$HEAD")
+          changed=$(git diff --name-only --no-renames "$BASE...$HEAD")
           while IFS= read -r f; do
             [ -n "$f" ] || continue
             while IFS= read -r p; do
