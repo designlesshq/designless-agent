@@ -14,3 +14,6 @@ MAINTAINERS.local.md
 
 # Canvas session stamp - carries a bind token, never in a public repo
 .designless/
+
+# Maintainer test suite - runs on maintainers' machines before every release, not part of the plugin
+bridge/tests/
