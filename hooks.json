@@ -1,0 +1,13 @@
+{
+  "designless": {
+    "SessionStart": [
+      { "type": "command", "command": "/bin/sh ./bin/designless hook session-start-inbox", "timeout": 30 }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "/bin/sh ./bin/designless hook canvas-wake", "timeout": 30 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "/bin/sh ./bin/designless hook canvas-drain-check", "timeout": 30 }
+    ]
+  }
+}

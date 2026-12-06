@@ -12,6 +12,7 @@
 //! same shapes (other copies of the plugin may be reading them), and the same
 //! fail-open rule: any error is silence and exit 0.
 
+mod antigravity;
 mod events;
 mod host_event;
 mod js;
@@ -81,8 +82,15 @@ pub fn run_hook(name: Option<&str>) -> i32 {
         }
         let env = Env::detect()?;
         let raw = read_stdin();
+        // Antigravity's input and output are put into and out of Claude
+        // Code's shape here, so every hook stays one set of code (antigravity.rs).
+        let host = js::parse(&raw).and_then(|v| antigravity::event(&v).map(|ev| (ev.to_string(), v.clone())));
+        let raw = match &host {
+            Some((_, v)) => antigravity::to_claude_input(v)?,
+            None => raw,
+        };
         let rt = runtime()?;
-        rt.block_on(async {
+        let out = rt.block_on(async {
             match name {
                 "session-start-inbox" => events::session_start(&raw, &env).await,
                 "canvas-wake" => events::canvas_wake(&raw, &env).await,
@@ -92,7 +100,11 @@ pub fn run_hook(name: Option<&str>) -> i32 {
                 "conversation-end" => host_event::conversation_end(&raw).await,
                 _ => None,
             }
-        })
+        })?;
+        match &host {
+            Some((ev, _)) => antigravity::to_antigravity_output(ev, &out),
+            None => Some(out),
+        }
     });
     if let Ok(Some(out)) = outcome {
         let mut stdout = std::io::stdout().lock();

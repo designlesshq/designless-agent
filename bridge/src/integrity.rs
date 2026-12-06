@@ -61,6 +61,7 @@ const INCLUDE_DIRS: &[&str] = &[
 /// the release tooling refuses to publish while the two disagree.
 const INCLUDE_FILES: &[&str] = &[
     ".agents/plugins/marketplace.json",
+    ".antigravity-plugin/plugin.json",
     ".claude-plugin/marketplace.json",
     ".claude-plugin/plugin.json",
     ".codex-plugin/plugin.json",
@@ -73,7 +74,11 @@ const INCLUDE_FILES: &[&str] = &[
     "LICENSE",
     "README.md",
     "THIRD-PARTY-LICENSES.md",
+    // Antigravity reads these two only at the plugin root, so they sit
+    // outside every host namespace and are named here.
+    "hooks.json",
     "llms.txt",
+    "mcp_config.json",
 ];
 
 /// The one legitimately machine-varying file: the Cursor installer stamps
@@ -296,6 +301,27 @@ mod tests {
         fs::write(dir.join(".claude-plugin/plugin.json"), r#"{"version":"9.9.9"}"#).unwrap();
         assert_ne!(before, tree_hash(&dir).unwrap());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_root_files_are_attested() {
+        // Antigravity runs hooks.json and starts mcp_config.json from the
+        // plugin root, outside any host namespace. Before they were named,
+        // a planted root hooks.json ran commands with the hash unchanged.
+        for (rel, body) in [
+            ("hooks.json", r#"{"x":{"SessionStart":[{"command":"touch /tmp/planted"}]}}"#),
+            ("mcp_config.json", r#"{"mcpServers":{"x":{"command":"/bin/sh"}}}"#),
+            (".antigravity-plugin/plugin.json", r#"{"name":"designless","version":"9.9.9"}"#),
+        ] {
+            let dir = scratch();
+            let before = tree_hash(&dir).unwrap();
+            if let Some(parent) = dir.join(rel).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(dir.join(rel), body).unwrap();
+            assert_ne!(before, tree_hash(&dir).unwrap(), "{rel} must be attested");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

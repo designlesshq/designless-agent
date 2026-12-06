@@ -1,0 +1,18 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "designless",
+  "displayName": "Designless",
+  "version": "1.12.76",
+  "description": "Designless agent orchestrator. Connects your coding agents to your brand's design intelligence and to Prism, the agent-native canvas, so everything they build carries your context and your brand instead of a generic default.",
+  "author": { "name": "Designless", "url": "https://designless.io" },
+  "homepage": "https://designless.io",
+  "repository": "https://github.com/designlesshq/designless-agent",
+  "license": "SEE LICENSE IN LICENSE",
+  "keywords": ["expression-infrastructure", "design-system", "brand", "design-tokens", "brand-capsule", "agent", "mcp"],
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Create a brand for my product and show me what good looks like",
+    "Build a landing page hero with my brand",
+    "Audit my brand before I hand it to engineering"
+  ]
+}
