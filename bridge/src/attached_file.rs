@@ -35,9 +35,8 @@ pub struct Call {
     pub card: Value,
 }
 
-/// An argument that may arrive as an object or as JSON text. The one rule
-/// for tool arguments: `identity::is_tool_call_request` reads them the same way.
-pub fn object(v: &Value) -> Option<Value> {
+/// An argument that may arrive as an object or as JSON text.
+fn object(v: &Value) -> Option<Value> {
     match v {
         Value::Object(_) => Some(v.clone()),
         Value::String(s) => serde_json::from_str::<Value>(s).ok().filter(Value::is_object),
@@ -48,9 +47,7 @@ pub fn object(v: &Value) -> Option<Value> {
 /// The attached file's call, whether the tool was called by its own name or
 /// through the tool that runs another by name. A notification is never one.
 pub fn call(frame: &Value) -> Option<Call> {
-    // The same request the bridge counts as a tool call everywhere else, so
-    // every file call taken here is also evidence of who is calling.
-    if !crate::identity::is_tool_call_request(frame) {
+    if frame.get("method")?.as_str()? != "tools/call" || frame.get("id").is_none_or(Value::is_null) {
         return None;
     }
     let params = frame.get("params")?;
@@ -365,19 +362,25 @@ mod tests {
     }
 
     #[test]
-    fn the_file_route_takes_only_what_counts_as_a_tool_call_request() {
+    fn the_file_route_takes_the_same_calls_it_always_has() {
+        // Routing is not the harness's business: any tool call with an id
+        // that is not null is the file route's, whatever else it carries.
         let args = json!({ "action": "card_file", "local_file": "/tmp/crew.xlsx" });
-        let ok = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } });
-        assert!(call(&ok).is_some());
-        let text = json!({ "jsonrpc": "2.0", "id": "c3", "method": "tools/call", "params": { "name": "less_job", "arguments": args.to_string() } });
-        assert!(call(&text).is_some(), "arguments as JSON text");
-        for bad in [
+        for frame in [
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "jsonrpc": "2.0", "id": "c3", "method": "tools/call", "params": { "name": "less_job", "arguments": args.to_string() } }),
+            json!({ "jsonrpc": "2.0", "id": 1.0, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
             json!({ "jsonrpc": "2.0", "id": false, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
-            json!({ "jsonrpc": "2.0", "id": 1.5, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
             json!({ "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
             json!({ "jsonrpc": "1.0", "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
         ] {
-            assert!(call(&bad).is_none(), "{bad}");
+            assert!(call(&frame).is_some(), "{frame}");
+        }
+        for frame in [
+            json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "jsonrpc": "2.0", "id": null, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+        ] {
+            assert!(call(&frame).is_none(), "a notification is never one: {frame}");
         }
     }
 

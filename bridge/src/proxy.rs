@@ -950,7 +950,7 @@ mod a_bridge_in_its_own_process {
         // so a notification answered, a stray line or a wrong reply fails.
         let want: Vec<serde_json::Value> = frames
             .iter()
-            .filter(|f| f.get("id").is_some_and(|i| i.is_string() || i.is_i64() || i.is_u64()))
+            .filter(|f| f.get("id").is_some_and(|i| !i.is_null()))
             .map(|f| serde_json::json!({ "jsonrpc": "2.0", "id": f["id"], "result": expected_result(f) }))
             .collect();
         let got = replies_in(&stdout).unwrap_or_else(|e| panic!("{e}"));
@@ -1032,6 +1032,15 @@ mod a_bridge_in_its_own_process {
             assert_eq!(sent["id"], format!("codex:{actor}"), "{sent}");
             assert_eq!(sent["session"], codex, "{sent}");
         }
+        // A file call whose id is 1.0 is still uploaded, as on main, but is not
+        // a request the harness check accepts, so the name stays Claude Code's.
+        let mut odd = card_file(9, &files, true, false);
+        odd["id"] = serde_json::json!(1.0);
+        let seen = run(&[("CLAUDE_CODE_SESSION_ID", CLAUDE_ID)], &[helper_initialize(), odd]);
+        assert!(seen[1].head.starts_with("POST /functions/v1/less-editor/less/job/card_file "), "{}", seen[1].head);
+        let sent: serde_json::Value = serde_json::from_str(&seen[1].header("x-designless-actor").unwrap()).unwrap();
+        assert_eq!(sent["harness"], "claude-code", "{sent}");
+        assert_eq!(sent["session"], codex, "the session is named as on main: {sent}");
         let _ = std::fs::remove_dir_all(&files);
     }
 
