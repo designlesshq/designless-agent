@@ -784,10 +784,22 @@ mod a_bridge_in_its_own_process {
             .env("DESIGNLESS_BRIDGE_LOG", "warn")
             .envs(host.iter().copied())
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = cmd.spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
+        // The child's stdout carries the bridge's replies among the test
+        // runner's own lines, and the runner starts the bridge after writing
+        // its "test ... " prefix with no newline; only JSON-RPC is the bridge's.
+        let stdout = child.stdout.take().unwrap();
+        let replies = std::thread::spawn(move || {
+            BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|l| l.find('{').and_then(|i| serde_json::from_str::<serde_json::Value>(&l[i..]).ok()))
+                .filter(|v| v.get("jsonrpc").is_some())
+                .collect::<Vec<_>>()
+        });
         let mut out = Vec::new();
         for frame in frames {
             stdin.write_all(format!("{frame}\n").as_bytes()).unwrap();
@@ -802,8 +814,21 @@ mod a_bridge_in_its_own_process {
             }
         }
         drop(stdin);
-        let _ = child.wait();
+        let status = child.wait().unwrap();
+        let replies = replies.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "the bridge exits cleanly when its input closes: {status}");
+        // Every request is answered once, with a result; notifications are not answered.
+        for frame in frames {
+            let answers: Vec<_> = replies.iter().filter(|r| r.get("id") == frame.get("id")).collect();
+            match frame.get("id").filter(|i| !i.is_null()) {
+                Some(id) => {
+                    assert_eq!(answers.len(), 1, "one answer to request {id}: {replies:?}");
+                    assert!(answers[0].get("result").is_some() && answers[0].get("error").is_none(), "{:?}", answers[0]);
+                }
+                None => assert!(answers.is_empty(), "a notification is not answered: {replies:?}"),
+            }
+        }
         out
     }
 
@@ -820,19 +845,27 @@ mod a_bridge_in_its_own_process {
         f
     }
 
+    fn codex_notification() -> serde_json::Value {
+        let mut f = with_codex_meta(0, "tools/call");
+        f.as_object_mut().unwrap().remove("id");
+        f
+    }
+
     #[test]
     fn a_helper_under_claude_code_is_claude_code_until_codex_itself_calls_a_tool() {
         let claude = crate::identity::session_label("claude", CLAUDE_ID).unwrap();
         let codex = crate::identity::session_label("codex", CODEX_ID).unwrap();
-        let seen = run(&[("CLAUDE_CODE_SESSION_ID", CLAUDE_ID)], &[helper_initialize(), with_codex_meta(2, "tools/list"), with_codex_meta(3, "tools/call")]);
+        let seen = run(&[("CLAUDE_CODE_SESSION_ID", CLAUDE_ID)], &[helper_initialize(), with_codex_meta(2, "tools/list"), codex_notification(), with_codex_meta(3, "tools/call")]);
         assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some("claude-code"), "{}", seen[0].head);
         assert_eq!(seen[0].header("x-designless-session"), Some(claude));
         // Any frame with Codex's metadata names the session, as it always has;
         // only Codex's own tool call is evidence enough to rename the harness.
         assert_eq!(seen[1].header("x-designless-session"), Some(codex.clone()));
         assert_eq!(seen[1].header("x-designless-harness").as_deref(), Some("claude-code"), "{}", seen[1].head);
-        assert_eq!(seen[2].header("x-designless-harness").as_deref(), Some("codex"), "{}", seen[2].head);
-        assert_eq!(seen[2].header("x-designless-session"), Some(codex));
+        // A tool call sent as a notification is not Codex calling a tool.
+        assert_eq!(seen[2].header("x-designless-harness").as_deref(), Some("claude-code"), "{}", seen[2].head);
+        assert_eq!(seen[3].header("x-designless-harness").as_deref(), Some("codex"), "{}", seen[3].head);
+        assert_eq!(seen[3].header("x-designless-session"), Some(codex));
     }
 
     #[test]

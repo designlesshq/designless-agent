@@ -228,7 +228,11 @@ impl Identity {
     pub fn learn_from(&mut self, frame: &Value) {
         if let Some(session) = session_from_frame(frame) {
             self.session = Some(session);
-            self.codex_called |= frame.get("method").and_then(Value::as_str) == Some("tools/call");
+            // Evidence that Codex itself is calling: a tool call request, which
+            // carries an id. A notification shaped like one names the session
+            // all the same, but is not evidence of who is speaking.
+            let request = frame.get("id").is_some_and(|id| !id.is_null());
+            self.codex_called |= request && frame.get("method").and_then(Value::as_str) == Some("tools/call");
         }
         let pinned = std::env::var("DESIGNLESS_HARNESS").ok().filter(|v| !v.trim().is_empty()).is_some();
         if !pinned {
@@ -346,6 +350,31 @@ mod tests {
         assert_eq!(id.session, session_label("codex", "0190abcd-0000-7000-8000-000000000001"), "a later frame without one keeps it");
         id.learn_from(&turn("0190abce-2222-7000-8000-000000000003"));
         assert_eq!(id.session, session_label("codex", "0190abce-2222-7000-8000-000000000003"));
+    }
+
+    #[test]
+    fn only_a_codex_tool_call_request_is_evidence_and_every_frame_still_names_the_session() {
+        const SID: &str = "0190abcd-0000-7000-8000-000000000001";
+        let codex = session_label("codex", SID);
+        let fresh = || Identity { harness: "unknown".into(), version: None, actor: "bef60331".into(), session: None, host: None, codex_called: false };
+        let meta = json!({ "x-codex-turn-metadata": { "session_id": SID } });
+        // A notification shaped like a tool call: no id, or a null one.
+        for frame in [
+            json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": null, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": { "_meta": meta } }),
+        ] {
+            let mut id = fresh();
+            id.learn_from(&frame);
+            assert_eq!(id.session, codex, "the session is named, as on every frame: {frame}");
+            assert!(!id.codex_called, "not evidence: {frame}");
+        }
+        for request_id in [json!(3), json!("call-3")] {
+            let mut id = fresh();
+            id.learn_from(&json!({ "jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": { "name": "x", "_meta": meta } }));
+            assert_eq!(id.session, codex);
+            assert!(id.codex_called, "a tool call request is evidence");
+        }
     }
 
     #[test]
