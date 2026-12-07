@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(harness_header_in(&id, none), "claude-code", "first frame: the inherited Claude Code session names it");
         assert_eq!(id.harness, "unknown", "what the client announced is kept as it was");
         assert_eq!(id.version.as_deref(), Some("1"));
-        id.learn_from(&serde_json::json!({ "id": 2, "method": "tools/call", "params": { "_meta": { "x-codex-turn-metadata": { "session_id": CODEX_ID } } } }));
+        id.learn_from(&serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "less_whoami", "_meta": { "x-codex-turn-metadata": { "session_id": CODEX_ID } } } }));
         assert_eq!(harness_header_in(&id, none), "codex", "second frame: Codex's own tool call moves the name");
         assert_eq!(id.session, session_label("codex", CODEX_ID));
         // A client that named itself is never renamed by its host.

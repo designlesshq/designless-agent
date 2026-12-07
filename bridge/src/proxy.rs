@@ -832,46 +832,57 @@ mod a_bridge_in_its_own_process {
             .stderr(Stdio::null());
         let mut child = cmd.spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        // The child's stdout carries the bridge's replies among the test
-        // runner's own lines, and the runner starts the bridge after writing
-        // its "test ... " prefix with no newline; only JSON-RPC is the bridge's.
         let stdout = child.stdout.take().unwrap();
         let replies = std::thread::spawn(move || {
-            BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-                .filter_map(|l| l.find('{').and_then(|i| serde_json::from_str::<serde_json::Value>(&l[i..]).ok()))
-                .filter(|v| v.get("jsonrpc").is_some())
-                .collect::<Vec<_>>()
+            let mut raw = String::new();
+            let _ = BufReader::new(stdout).read_to_string(&mut raw);
+            raw
         });
         let mut out = Vec::new();
         for frame in frames {
             stdin.write_all(format!("{frame}\n").as_bytes()).unwrap();
             stdin.flush().unwrap();
+            // The next request the server sees is this frame's, and nothing else.
             let mark = marker(frame);
-            loop {
-                let s = seen.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{mark} never reached the server"));
-                if s.head.contains(&mark) || s.body.contains(&mark) {
-                    out.push(s);
-                    break;
-                }
+            let s = seen.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{mark} never reached the server"));
+            assert!(s.head.contains(&mark) || s.body.contains(&mark), "expected {mark}, the server saw: {} {}", s.head, s.body);
+            if mark.starts_with("\"method\"") {
+                let body: serde_json::Value = serde_json::from_str(&s.body).unwrap();
+                assert_eq!(&body, frame, "the frame is forwarded as it was sent");
             }
+            out.push(s);
         }
         drop(stdin);
         let status = child.wait().unwrap();
-        let replies = replies.join().unwrap();
+        let stdout = replies.join().unwrap();
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "the server saw a request no frame asked for");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(status.success(), "the bridge exits cleanly when its input closes: {status}");
-        // Exactly one answer per request, in order, each a result; nothing
-        // else on stdout, so a notification answered even with a null id fails.
-        let requests: Vec<_> = frames.iter().filter_map(|f| f.get("id").filter(|i| i.is_string() || i.is_i64() || i.is_u64()).cloned()).collect();
-        let answered: Vec<_> = replies.iter().map(|r| r.get("id").cloned().unwrap_or(serde_json::Value::Null)).collect();
-        assert_eq!(answered, requests, "stdout holds exactly the request replies: {replies:?}");
-        let expected: Vec<_> = frames.iter().filter(|f| f.get("id").is_some_and(|i| i.is_string() || i.is_i64() || i.is_u64())).map(expected_result).collect();
-        for (r, want) in replies.iter().zip(&expected) {
-            assert_eq!(r.get("error"), None, "{r}");
-            assert_eq!(r.get("result"), Some(want), "the bridge hands back the server's answer, success and all: {r}");
+        // Stdout is the test runner's own fixed lines around the bridge's
+        // replies, the first written straight after the runner's "test ... "
+        // prefix. Only those known lines are taken off; every line left must
+        // be exactly the JSON-RPC 2.0 reply each request is owed, in order,
+        // so a notification answered, a stray line or a wrong reply fails.
+        let head = "\nrunning 1 test\ntest proxy::a_bridge_in_its_own_process::child_bridge_entry ... ";
+        let body = stdout.strip_prefix(head).unwrap_or_else(|| panic!("unexpected start of stdout: {stdout:?}"));
+        let tail = body.rfind("ok\n\ntest result: ok. 1 passed; 0 failed;").unwrap_or_else(|| panic!("the bridge's run did not pass: {stdout:?}"));
+        let lines: Vec<&str> = body[..tail].lines().collect();
+        let want: Vec<serde_json::Value> = frames
+            .iter()
+            .filter(|f| f.get("id").is_some_and(|i| i.is_string() || i.is_i64() || i.is_u64()))
+            .map(|f| serde_json::json!({ "jsonrpc": "2.0", "id": f["id"], "result": expected_result(f) }))
+            .collect();
+        let got: Vec<serde_json::Value> = lines.iter().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON on stdout: {l:?} ({e})"))).collect();
+        assert_eq!(got, want, "stdout holds exactly the replies owed, in order: {stdout:?}");
+        // One process, one actor, and the desktop's token as given.
+        let first = out.first().and_then(|s| s.header("x-designless-actor"));
+        for s in &out {
+            assert_eq!(s.header("authorization").as_deref(), Some("Bearer t0"), "{}", s.head);
+            if s.head.contains("/mcp ") {
+                assert_eq!(s.header("x-designless-actor"), first, "{}", s.head);
+            }
         }
+        assert!(first.as_deref().is_some_and(|a| a.len() == 8 && a.chars().all(|c| c.is_ascii_hexdigit())), "{first:?}");
         out
     }
 
