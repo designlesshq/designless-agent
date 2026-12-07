@@ -237,6 +237,7 @@ impl Identity {
             self.session = None;
             self.host = None;
         }
+        host_session::name_by_host(&mut self.harness, &mut self.version, self.session.as_deref());
     }
 
     /// `claude-code/2.3.1`, or `claude-code` when no version was announced.
