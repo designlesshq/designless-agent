@@ -46,6 +46,10 @@ pub struct Identity {
     /// The process that started this bridge, for a session named by Claude
     /// Code's environment: where a later conversation's name is looked up.
     pub host: Option<Host>,
+    /// Whether Codex itself has named its session on a tool call. Only that is
+    /// evidence enough to name an unknown client Codex; a session named on any
+    /// other frame still travels as the session, as it always has.
+    pub codex_called: bool,
 }
 
 /// The name a host session goes by on the wire: the host, a colon, and the
@@ -76,10 +80,6 @@ pub fn session_from_env() -> Option<String> {
 /// Codex gives its MCP servers no session in the environment, but names it on
 /// every tool call, in the turn metadata.
 pub fn session_from_frame(frame: &Value) -> Option<String> {
-    // Only the tool call Codex itself sends; any other frame names no session.
-    if frame.get("method").and_then(Value::as_str) != Some("tools/call") {
-        return None;
-    }
     let id = frame.pointer("/params/_meta/x-codex-turn-metadata/session_id")?.as_str()?;
     session_label("codex", id)
 }
@@ -199,7 +199,7 @@ impl Identity {
             .unwrap_or_else(|| "unknown".to_string());
         let session = session_from_env();
         let host = session.as_ref().and_then(|_| host_session::bridge_host());
-        Self { harness, version: None, actor, session, host }
+        Self { harness, version: None, actor, session, host, codex_called: false }
     }
 
     /// The conversation to name on the wire now. A Claude Code session can
@@ -228,6 +228,7 @@ impl Identity {
     pub fn learn_from(&mut self, frame: &Value) {
         if let Some(session) = session_from_frame(frame) {
             self.session = Some(session);
+            self.codex_called |= frame.get("method").and_then(Value::as_str) == Some("tools/call");
         }
         let pinned = std::env::var("DESIGNLESS_HARNESS").ok().filter(|v| !v.trim().is_empty()).is_some();
         if !pinned {
@@ -296,11 +297,11 @@ mod tests {
 
     #[test]
     fn the_identity_learns_the_harness_from_the_handshake_and_says_it_with_its_version() {
-        let mut id = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: None, host: None };
+        let mut id = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: None, host: None, codex_called: false };
         id.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "Codex", "version": "0.9.0" } } }));
         assert_eq!(id.harness, "codex");
         assert_eq!(id.harness_header(), "codex/0.9.0");
-        let bare = Identity { harness: "cursor".into(), version: None, actor: "ab12cd34".into(), session: None, host: None };
+        let bare = Identity { harness: "cursor".into(), version: None, actor: "ab12cd34".into(), session: None, host: None, codex_called: false };
         assert_eq!(bare.harness_header(), "cursor");
     }
 
@@ -335,7 +336,7 @@ mod tests {
 
     #[test]
     fn the_identity_keeps_the_latest_session_a_tool_call_names() {
-        let mut id = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: None, host: None };
+        let mut id = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: None, host: None, codex_called: false };
         id.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "codex-mcp-client", "version": "0.162.0" } } }));
         assert_eq!(id.session, None, "Codex has said nothing about its session yet");
         let turn = |sid: &str| json!({ "method": "tools/call", "params": { "_meta": { "x-codex-turn-metadata": { "session_id": sid } } } });
@@ -383,10 +384,10 @@ mod tests {
     #[test]
     fn a_claude_session_inherited_by_another_host_is_dropped_and_kept_by_claude_code() {
         let inherited = session_label("claude", "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f");
-        let mut codex = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: inherited.clone(), host: None };
+        let mut codex = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: inherited.clone(), host: None, codex_called: false };
         codex.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "codex-mcp-client" } } }));
         assert_eq!(codex.session, None, "a Codex run started from a Claude Code shell is not that Claude session");
-        let mut claude = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: inherited.clone(), host: None };
+        let mut claude = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: inherited.clone(), host: None, codex_called: false };
         claude.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "claude-code", "version": "2.1.295" } } }));
         assert_eq!(claude.session, inherited);
     }
@@ -398,7 +399,7 @@ mod tests {
         let host = Host { pid: 4242, started: (1_700_000_000, 5) };
         let started_in = session_label("claude", "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f");
         let now_in = session_label("claude", "0f0e0d0c-0b0a-4908-8706-050403020100").unwrap();
-        let mut id = Identity { harness: "claude-code".into(), version: None, actor: "ab12cd34".into(), session: started_in.clone(), host: Some(host) };
+        let mut id = Identity { harness: "claude-code".into(), version: None, actor: "ab12cd34".into(), session: started_in.clone(), host: Some(host), codex_called: false };
         assert_eq!(id.wire_session_in(Some(&home)), started_in, "nothing left: the name it started with");
         host_session::write(&home, host, &now_in, 1).unwrap();
         assert_eq!(id.wire_session_in(Some(&home)), Some(now_in.clone()), "after a clear: the conversation now open");
@@ -409,10 +410,10 @@ mod tests {
         id.host = Some(host);
         // A Codex session is named on every call; a file never overrides it.
         let codex = session_label("codex", "0190abcd-0000-7000-8000-000000000001");
-        let c = Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: codex.clone(), host: Some(host) };
+        let c = Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: codex.clone(), host: Some(host), codex_called: false };
         assert_eq!(c.wire_session_in(Some(&home)), codex);
         // A Claude session dropped because another host started this bridge stays unnamed.
-        let mut inherited = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: started_in.clone(), host: Some(host) };
+        let mut inherited = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: started_in.clone(), host: Some(host), codex_called: false };
         inherited.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "codex-mcp-client" } } }));
         assert_eq!(inherited.wire_session_in(Some(&home)), None);
         assert_eq!(inherited.host, None);
