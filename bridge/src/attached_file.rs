@@ -383,24 +383,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_helper_that_names_no_harness_is_sent_as_its_host_in_the_actor() {
-        // A helper run inside Claude Code announced a name of its own.
-        let session = crate::identity::session_label("claude", "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f").unwrap();
-        let helper = Identity { harness: "unknown".into(), version: Some("1".into()), actor: "bef60331".into(), session: Some(session.clone()), host: None, codex_called: false };
-        // The tests may themselves run under Codex, whose own ids name it first.
-        let codex = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"].iter().any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
-        let host = if codex { "codex" } else { "claude-code" };
-        let p = file("crew.xlsx", &zip(b"x")).await;
-        let (url, seen) = server(vec![(200, r#"{"ok":true}"#)]).await;
-        answer(&Client::new(), &url, &tokens(), &helper, &direct(json!({ "action": "card_file", "local_file": p.to_str().unwrap() }))).await.unwrap().unwrap();
-        let head = seen.await.unwrap()[0].0.to_ascii_lowercase();
-        assert!(head.contains(&format!(r#""harness":"{host}""#)), "{head}");
-        assert!(head.contains(&format!(r#""id":"{host}:bef60331""#)), "{head}");
-        assert!(!head.contains("unknown"), "{head}");
-        assert!(head.contains(&format!(r#""session":"{session}""#)), "{head}");
-    }
-
-    #[tokio::test]
     async fn a_refusal_is_the_servers_words_and_marked_an_error() {
         let p = file("crew.xlsx", &zip(b"x")).await;
         let said = r#"{"error":"not_open","message":"Job cards are not open here."}"#;

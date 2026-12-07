@@ -754,9 +754,18 @@ mod a_bridge_in_its_own_process {
                 let mut body = vec![0u8; len];
                 let _ = conn.read_exact(&mut body);
                 let body = String::from_utf8_lossy(&body).into_owned();
-                let id = serde_json::from_str::<serde_json::Value>(&body).ok().map(|v| v["id"].clone()).unwrap_or_default();
-                let reply = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string();
-                let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).as_bytes());
+                let rpc = serde_json::from_str::<serde_json::Value>(&body).ok();
+                let id = rpc.as_ref().and_then(|v| v.get("id")).filter(|i| !i.is_null()).cloned();
+                // The MCP server answers a notification with an empty 202, and
+                // anything else (the file route's form) with a JSON object.
+                let answer = match (&rpc, id) {
+                    (Some(_), None) => "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                    (_, id) => {
+                        let reply = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string();
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len())
+                    }
+                };
+                let _ = conn.write_all(answer.as_bytes());
                 let _ = tx.send(Seen { head, body });
             }
         });
@@ -781,6 +790,7 @@ mod a_bridge_in_its_own_process {
             .env("DESIGNLESS_BRIDGE_MODE", "anchored")
             .env("DESIGNLESS_IPC_SOCKET", &sock)
             .env("DESIGNLESS_MCP_URL", &url)
+            .env("DESIGNLESS_EDITOR_URL", url.replace("/mcp", "/functions/v1/less-editor"))
             .env("DESIGNLESS_BRIDGE_LOG", "warn")
             .envs(host.iter().copied())
             .stdin(Stdio::piped())
@@ -804,10 +814,10 @@ mod a_bridge_in_its_own_process {
         for frame in frames {
             stdin.write_all(format!("{frame}\n").as_bytes()).unwrap();
             stdin.flush().unwrap();
-            let method = frame["method"].as_str().unwrap();
+            let mark = marker(frame);
             loop {
-                let s = seen.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{method} never reached the server"));
-                if s.body.contains(&format!("\"method\":\"{method}\"")) {
+                let s = seen.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{mark} never reached the server"));
+                if s.head.contains(&mark) || s.body.contains(&mark) {
                     out.push(s);
                     break;
                 }
@@ -818,16 +828,13 @@ mod a_bridge_in_its_own_process {
         let replies = replies.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(status.success(), "the bridge exits cleanly when its input closes: {status}");
-        // Every request is answered once, with a result; notifications are not answered.
-        for frame in frames {
-            let answers: Vec<_> = replies.iter().filter(|r| r.get("id") == frame.get("id")).collect();
-            match frame.get("id").filter(|i| !i.is_null()) {
-                Some(id) => {
-                    assert_eq!(answers.len(), 1, "one answer to request {id}: {replies:?}");
-                    assert!(answers[0].get("result").is_some() && answers[0].get("error").is_none(), "{:?}", answers[0]);
-                }
-                None => assert!(answers.is_empty(), "a notification is not answered: {replies:?}"),
-            }
+        // Exactly one answer per request, in order, each a result; nothing
+        // else on stdout, so a notification answered even with a null id fails.
+        let requests: Vec<_> = frames.iter().filter_map(|f| f.get("id").filter(|i| i.is_string() || i.is_i64() || i.is_u64()).cloned()).collect();
+        let answered: Vec<_> = replies.iter().map(|r| r.get("id").cloned().unwrap_or(serde_json::Value::Null)).collect();
+        assert_eq!(answered, requests, "stdout holds exactly the request replies: {replies:?}");
+        for r in &replies {
+            assert!(r.get("result").is_some() && r.get("error").is_none(), "{r}");
         }
         out
     }
@@ -843,6 +850,43 @@ mod a_bridge_in_its_own_process {
             f["params"]["arguments"] = serde_json::json!({});
         }
         f
+    }
+
+    /// What identifies a frame's request at the server: the file route posts
+    /// a form to its own path; everything else carries its method.
+    fn marker(frame: &serde_json::Value) -> String {
+        if frame["params"]["arguments"]["action"] == "card_file" {
+            "/less/job/card_file".to_string()
+        } else {
+            format!("\"method\":\"{}\"", frame["method"].as_str().unwrap())
+        }
+    }
+
+    fn card_file(id: u32, dir: &std::path::Path) -> serde_json::Value {
+        let path = dir.join("crew.xlsx");
+        std::fs::write(&path, [0x50, 0x4b, 0x03, 0x04, b'x']).unwrap();
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "less_job", "arguments": { "action": "card_file", "local_file": path.to_str().unwrap() } } })
+    }
+
+    #[test]
+    fn the_file_route_names_the_helper_by_its_host_literally() {
+        let files = std::env::temp_dir().join(format!("bridge-child-files-{}", std::process::id()));
+        std::fs::create_dir_all(&files).unwrap();
+        for (host, vars) in [
+            // A Codex variable that is not a session id does not outrank a real Claude Code session.
+            ("claude-code", vec![("CLAUDE_CODE_SESSION_ID", CLAUDE_ID), ("CODEX_THREAD_ID", "not a session")]),
+            ("codex", vec![("CLAUDE_CODE_SESSION_ID", CLAUDE_ID), ("CODEX_THREAD_ID", CODEX_ID)]),
+            ("unknown", vec![]),
+        ] {
+            let seen = run(&vars, &[helper_initialize(), card_file(2, &files)]);
+            let actor = seen[0].header("x-designless-actor").unwrap();
+            let sent = seen[1].header("x-designless-actor").unwrap();
+            let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+            assert_eq!(sent["harness"], host, "{sent}");
+            assert_eq!(sent["id"], format!("{host}:{actor}"), "{sent}");
+            assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some(if host == "unknown" { "unknown/1" } else { host }));
+        }
+        let _ = std::fs::remove_dir_all(&files);
     }
 
     fn codex_notification() -> serde_json::Value {

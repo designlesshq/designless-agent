@@ -229,9 +229,10 @@ impl Identity {
         if let Some(session) = session_from_frame(frame) {
             self.session = Some(session);
             // Evidence that Codex itself is calling: a tool call request, which
-            // carries an id. A notification shaped like one names the session
+            // carries a string or integer id, as JSON-RPC requires. A
+            // notification, or a frame with any other id, names the session
             // all the same, but is not evidence of who is speaking.
-            let request = frame.get("id").is_some_and(|id| !id.is_null());
+            let request = frame.get("id").is_some_and(|id| id.is_string() || id.is_i64() || id.is_u64());
             self.codex_called |= request && frame.get("method").and_then(Value::as_str) == Some("tools/call");
         }
         let pinned = std::env::var("DESIGNLESS_HARNESS").ok().filter(|v| !v.trim().is_empty()).is_some();
@@ -363,13 +364,19 @@ mod tests {
             json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
             json!({ "jsonrpc": "2.0", "id": null, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": { "_meta": meta } }),
+            // Ids JSON-RPC does not allow: only a string or an integer names a request.
+            json!({ "jsonrpc": "2.0", "id": false, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": true, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": 1.5, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": {}, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": [3], "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
         ] {
             let mut id = fresh();
             id.learn_from(&frame);
             assert_eq!(id.session, codex, "the session is named, as on every frame: {frame}");
             assert!(!id.codex_called, "not evidence: {frame}");
         }
-        for request_id in [json!(3), json!("call-3")] {
+        for request_id in [json!(3), json!(-3), json!(u64::MAX), json!("call-3")] {
             let mut id = fresh();
             id.learn_from(&json!({ "jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": { "name": "x", "_meta": meta } }));
             assert_eq!(id.session, codex);
