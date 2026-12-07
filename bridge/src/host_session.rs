@@ -264,6 +264,90 @@ pub fn on_session_start(home: &Path, source: Option<&str>, session_id: Option<&s
     follow(home, source, name, host, SystemTime::now())
 }
 
+/// The harness a bridge names when the client named none it knows: the host
+/// it runs under (2026-12-07). A helper script run inside an agent session
+/// starts the bridge itself and announces a name of its own, but the host is
+/// who is speaking. In order: Codex naming its session on its own tool call
+/// (`codex_called`; a session named on any other frame is not evidence of
+/// who is speaking); Codex's own id variables, which Codex sets for every
+/// command it runs (a Codex run started from Claude Code inherits Claude
+/// Code's too, so Codex's are read first, as `identity::host_named_by` does);
+/// a Claude Code session the bridge inherited, or Claude Code's own id
+/// variable. A variable counts only when its value reads as a session id.
+/// Naming only: nothing here refuses or holds a session, and with no host it
+/// stays unknown.
+pub fn harness_of_host<I, K, V>(session: Option<&str>, codex_called: bool, vars: I) -> Option<&'static str>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let host = session.and_then(|s| s.split_once(':')).map(|(host, _)| host);
+    if codex_called && host == Some("codex") {
+        return Some("codex");
+    }
+    let (mut codex, mut claude) = (false, false);
+    for (k, v) in vars {
+        // Only a value that reads as a session id, as `session_label` reads
+        // one, says a host is there. Naming only: the session header is not
+        // built from these.
+        if crate::identity::session_label("host", v.as_ref()).is_none() {
+            continue;
+        }
+        codex |= matches!(k.as_ref(), "CODEX_THREAD_ID" | "CODEX_SESSION_ID");
+        claude |= k.as_ref() == "CLAUDE_CODE_SESSION_ID";
+    }
+    if codex {
+        Some("codex")
+    } else if host == Some("claude") || claude {
+        Some("claude-code")
+    } else {
+        None
+    }
+}
+
+/// The harness to name and its version. What the client announced is kept
+/// apart in `Identity::harness` and wins whenever it is known; only an
+/// unknown one is named by its host, worked out afresh on every frame so a
+/// later Codex tool call can still move it. The helper's version is not the
+/// host's, so a host-named harness carries none.
+pub fn named_harness_in<I, K, V>(id: &crate::identity::Identity, vars: I) -> (String, Option<String>)
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    if id.harness == "unknown" {
+        if let Some(host) = harness_of_host(id.session.as_deref(), id.codex_called, vars) {
+            return (host.to_string(), None);
+        }
+    }
+    (id.harness.clone(), id.version.clone())
+}
+
+/// `claude-code/2.3.1`, or the bare slug when there is no version.
+pub fn harness_header_in<I, K, V>(id: &crate::identity::Identity, vars: I) -> String
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    match named_harness_in(id, vars) {
+        (harness, Some(v)) if !v.is_empty() => format!("{harness}/{v}"),
+        (harness, _) => harness,
+    }
+}
+
+/// The variables this process was started with, for the functions above.
+pub fn env_vars() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+}
+
+/// The harness slug this bridge names, from its own environment.
+pub fn named_harness(id: &crate::identity::Identity) -> String {
+    named_harness_in(id, env_vars()).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,8 +364,99 @@ mod tests {
         rows.iter().map(|&(pid, ppid, name, s)| (pid, Proc { ppid, name: name.into(), started: (s, 7) })).collect()
     }
 
+
+    const CODEX_ID: &str = "0190abcd-0000-7000-8000-000000000001";
+    const HELPER: &str = "designless-uat-harness";
+
+    fn helper_initialize() -> serde_json::Value {
+        serde_json::json!({ "method": "initialize", "params": { "clientInfo": { "name": HELPER, "version": "1" } } })
+    }
+
+    #[test]
+    fn a_helper_under_codex_with_no_turn_metadata_is_named_codex_and_its_session_is_untouched() {
+        use crate::identity::{session_label, Identity};
+        // Codex runs the helper; the helper sends only its handshake, never Codex's turn metadata.
+        let codex_vars = [("CODEX_THREAD_ID", CODEX_ID), ("HOME", "/h")];
+        let mut bare = Identity { harness: "unknown".into(), version: None, actor: "bef60331".into(), session: None, host: None, codex_called: false };
+        bare.learn_from(&helper_initialize());
+        assert_eq!(harness_header_in(&bare, codex_vars), "codex");
+        assert_eq!(bare.session, None, "the session header is not invented");
+        assert_eq!(harness_header_in(&bare, [("CODEX_SESSION_ID", CODEX_ID)]), "codex");
+        // Codex started from a Claude Code shell: the helper inherits both; Codex is nearer.
+        let inherited = session_label("claude", "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f");
+        let mut nested = Identity { harness: "unknown".into(), version: None, actor: "bef60331".into(), session: inherited.clone(), host: None, codex_called: false };
+        nested.learn_from(&helper_initialize());
+        assert_eq!(harness_header_in(&nested, codex_vars), "codex");
+        assert_eq!(nested.session, inherited, "the session header is the same as before");
+        // No host at all: unknown, and nothing refused.
+        assert_eq!(harness_header_in(&bare, [("HOME", "/h")]), "unknown/1");
+        assert_eq!(harness_header_in(&bare, [("CODEX_THREAD_ID", "  ")]), "unknown/1");
+    }
+
+    #[test]
+    fn the_announced_harness_stays_apart_so_later_codex_metadata_moves_the_fallback() {
+        use crate::identity::{session_label, Identity};
+        let none: [(&str, &str); 0] = [];
+        let inherited = session_label("claude", "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f");
+        let mut id = Identity { harness: "unknown".into(), version: None, actor: "bef60331".into(), session: inherited, host: None, codex_called: false };
+        id.learn_from(&helper_initialize());
+        assert_eq!(harness_header_in(&id, none), "claude-code", "first frame: the inherited Claude Code session names it");
+        assert_eq!(id.harness, "unknown", "what the client announced is kept as it was");
+        assert_eq!(id.version.as_deref(), Some("1"));
+        id.learn_from(&serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "less_whoami", "_meta": { "x-codex-turn-metadata": { "session_id": CODEX_ID } } } }));
+        assert_eq!(harness_header_in(&id, none), "codex", "second frame: Codex's own tool call moves the name");
+        assert_eq!(id.session, session_label("codex", CODEX_ID));
+        // A client that named itself is never renamed by its host.
+        let mut cursor = Identity { harness: "unknown".into(), version: None, actor: "bef60331".into(), session: None, host: None, codex_called: false };
+        cursor.learn_from(&serde_json::json!({ "method": "initialize", "params": { "clientInfo": { "name": "Cursor", "version": "1.2" } } }));
+        assert_eq!(harness_header_in(&cursor, [("CODEX_THREAD_ID", CODEX_ID)]), "cursor/1.2");
+    }
+
     const NAME: &str = "claude:0a1b2c3d";
     const OTHER: &str = "claude:99887766";
+
+    #[test]
+    fn a_client_that_names_no_harness_under_a_claude_code_host_is_claude_code() {
+        use crate::identity::{session_label, Identity};
+        use serde_json::json;
+        // A helper script inside a Claude Code session starts the bridge and
+        // announces itself by a name of its own: the host is still Claude Code.
+        let session = session_label("claude", "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f");
+        let mut id = Identity { harness: "unknown".into(), version: None, actor: "bef60331".into(), session: session.clone(), host: None, codex_called: false };
+        id.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "designless-uat-harness", "version": "1.0.0" } } }));
+        let none: [(&str, &str); 0] = [];
+        assert_eq!(named_harness_in(&id, none), ("claude-code".to_string(), None), "the helper's version is not Claude Code's");
+        assert_eq!(harness_header_in(&id, none), "claude-code");
+        assert_eq!(id.session, session, "the session stays named");
+        // A harness that names itself keeps its own name, version and all.
+        let mut cursor = Identity { harness: "unknown".into(), version: None, actor: "bef60331".into(), session: session.clone(), host: None, codex_called: false };
+        cursor.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "Cursor", "version": "1.2" } } }));
+        assert_eq!(harness_header_in(&cursor, none), "cursor/1.2");
+    }
+
+    #[test]
+    fn an_unnamed_harness_takes_the_name_of_the_host_it_runs_under() {
+        let none: [(&str, &str); 0] = [];
+        assert_eq!(harness_of_host(Some("claude:0a1b2c3d"), false, none), Some("claude-code"));
+        assert_eq!(harness_of_host(Some("codex:0a1b2c3d"), true, none), Some("codex"), "Codex's own tool call");
+        assert_eq!(harness_of_host(Some("codex:0a1b2c3d"), false, none), None, "metadata on another frame is no evidence");
+        assert_eq!(harness_of_host(Some("codex:0a1b2c3d"), false, [("CLAUDE_CODE_SESSION_ID", "3f2c")]), Some("claude-code"));
+        assert_eq!(harness_of_host(None, false, [("CODEX_THREAD_ID", "0190")]), Some("codex"));
+        assert_eq!(harness_of_host(Some("claude:0a1b2c3d"), false, [("CODEX_SESSION_ID", "0190")]), Some("codex"), "Codex is nearer");
+        assert_eq!(harness_of_host(None, false, [("CLAUDE_CODE_SESSION_ID", "3f2c"), ("CODEX_THREAD_ID", "0190")]), Some("codex"));
+        // A Codex setting that is not its session id, or an empty id, names nothing.
+        assert_eq!(harness_of_host(None, false, [("CODEX_HOME", "/h/.codex")]), None);
+        assert_eq!(harness_of_host(None, false, [("CLAUDE_CODE_SESSION_ID", " ")]), None);
+        assert_eq!(harness_of_host(Some("claude:0a1b2c3d"), false, [("CODEX_HOME", "/h/.codex")]), Some("claude-code"));
+        // A value that is not a session id names no host, as `session_label` reads ids.
+        assert_eq!(harness_of_host(Some("claude:0a1b2c3d"), false, [("CODEX_THREAD_ID", "not a session")]), Some("claude-code"));
+        assert_eq!(harness_of_host(None, false, [("CODEX_SESSION_ID", "a;b")]), None);
+        assert_eq!(harness_of_host(None, false, [("CLAUDE_CODE_SESSION_ID", "not a session")]), None);
+        assert_eq!(harness_of_host(None, false, [("CLAUDE_CODE_SESSION_ID", "x".repeat(129).as_str())]), None);
+        // No session, or one no host is known by: still unknown, and never refused.
+        assert_eq!(harness_of_host(None, false, none), None);
+        assert_eq!(harness_of_host(Some("other:0a1b2c3d"), false, none), None);
+    }
 
     #[test]
     fn the_host_is_the_nearest_process_above_that_is_not_a_shell() {

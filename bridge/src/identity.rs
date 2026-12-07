@@ -46,6 +46,10 @@ pub struct Identity {
     /// The process that started this bridge, for a session named by Claude
     /// Code's environment: where a later conversation's name is looked up.
     pub host: Option<Host>,
+    /// Whether Codex itself has named its session on a tool call. Only that is
+    /// evidence enough to name an unknown client Codex; a session named on any
+    /// other frame still travels as the session, as it always has.
+    pub codex_called: bool,
 }
 
 /// The name a host session goes by on the wire: the host, a colon, and the
@@ -78,6 +82,27 @@ pub fn session_from_env() -> Option<String> {
 pub fn session_from_frame(frame: &Value) -> Option<String> {
     let id = frame.pointer("/params/_meta/x-codex-turn-metadata/session_id")?.as_str()?;
     session_label("codex", id)
+}
+
+/// Whether a frame is a complete MCP tool call request, every field it reads
+/// checked: `jsonrpc` is "2.0"; `method` is "tools/call"; `id` is a string or
+/// an integer, as JSON-RPC requires of a request; `params` is an object whose
+/// `name` is a non-empty string and whose `arguments`, when present, is an
+/// object, or JSON text on a call the file route reads as its own
+/// (`attached_file::call`), which takes its arguments either way. This check
+/// names the harness only: routing and the session are decided as before. A notification, or a frame missing or misshaping any of these,
+/// is not Codex calling a tool. (The session id in `_meta` is read and
+/// checked by `session_from_frame`.)
+pub fn is_tool_call_request(frame: &Value) -> bool {
+    let id_ok = frame.get("id").is_some_and(|id| id.is_string() || id.is_i64() || id.is_u64());
+    let Some(params) = frame.get("params").and_then(Value::as_object) else {
+        return false;
+    };
+    frame.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && frame.get("method").and_then(Value::as_str) == Some("tools/call")
+        && id_ok
+        && params.get("name").and_then(Value::as_str).is_some_and(|n| !n.is_empty())
+        && params.get("arguments").is_none_or(|a| a.is_object() || (a.is_string() && crate::attached_file::call(frame).is_some()))
 }
 
 /// The host whose session `session_id` is, read from the variables a process
@@ -195,7 +220,7 @@ impl Identity {
             .unwrap_or_else(|| "unknown".to_string());
         let session = session_from_env();
         let host = session.as_ref().and_then(|_| host_session::bridge_host());
-        Self { harness, version: None, actor, session, host }
+        Self { harness, version: None, actor, session, host, codex_called: false }
     }
 
     /// The conversation to name on the wire now. A Claude Code session can
@@ -224,6 +249,9 @@ impl Identity {
     pub fn learn_from(&mut self, frame: &Value) {
         if let Some(session) = session_from_frame(frame) {
             self.session = Some(session);
+            // Any frame names the session; only a whole tool call request is
+            // evidence of who is speaking.
+            self.codex_called |= is_tool_call_request(frame);
         }
         let pinned = std::env::var("DESIGNLESS_HARNESS").ok().filter(|v| !v.trim().is_empty()).is_some();
         if !pinned {
@@ -241,10 +269,7 @@ impl Identity {
 
     /// `claude-code/2.3.1`, or `claude-code` when no version was announced.
     pub fn harness_header(&self) -> String {
-        match &self.version {
-            Some(v) if !v.is_empty() => format!("{}/{}", self.harness, v),
-            _ => self.harness.clone(),
-        }
+        host_session::harness_header_in(self, host_session::env_vars())
     }
 }
 
@@ -295,11 +320,11 @@ mod tests {
 
     #[test]
     fn the_identity_learns_the_harness_from_the_handshake_and_says_it_with_its_version() {
-        let mut id = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: None, host: None };
+        let mut id = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: None, host: None, codex_called: false };
         id.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "Codex", "version": "0.9.0" } } }));
         assert_eq!(id.harness, "codex");
         assert_eq!(id.harness_header(), "codex/0.9.0");
-        let bare = Identity { harness: "cursor".into(), version: None, actor: "ab12cd34".into(), session: None, host: None };
+        let bare = Identity { harness: "cursor".into(), version: None, actor: "ab12cd34".into(), session: None, host: None, codex_called: false };
         assert_eq!(bare.harness_header(), "cursor");
     }
 
@@ -334,7 +359,7 @@ mod tests {
 
     #[test]
     fn the_identity_keeps_the_latest_session_a_tool_call_names() {
-        let mut id = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: None, host: None };
+        let mut id = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: None, host: None, codex_called: false };
         id.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "codex-mcp-client", "version": "0.162.0" } } }));
         assert_eq!(id.session, None, "Codex has said nothing about its session yet");
         let turn = |sid: &str| json!({ "method": "tools/call", "params": { "_meta": { "x-codex-turn-metadata": { "session_id": sid } } } });
@@ -344,6 +369,59 @@ mod tests {
         assert_eq!(id.session, session_label("codex", "0190abcd-0000-7000-8000-000000000001"), "a later frame without one keeps it");
         id.learn_from(&turn("0190abce-2222-7000-8000-000000000003"));
         assert_eq!(id.session, session_label("codex", "0190abce-2222-7000-8000-000000000003"));
+    }
+
+    #[test]
+    fn only_a_codex_tool_call_request_is_evidence_and_every_frame_still_names_the_session() {
+        const SID: &str = "0190abcd-0000-7000-8000-000000000001";
+        let codex = session_label("codex", SID);
+        let fresh = || Identity { harness: "unknown".into(), version: None, actor: "bef60331".into(), session: None, host: None, codex_called: false };
+        let meta = json!({ "x-codex-turn-metadata": { "session_id": SID } });
+        // A notification shaped like a tool call: no id, or a null one.
+        for frame in [
+            json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": null, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": { "_meta": meta } }),
+            // Ids JSON-RPC does not allow: only a string or an integer names a request.
+            json!({ "jsonrpc": "2.0", "id": false, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": true, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": 1.5, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": {}, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": [3], "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            // Every other field a tool call request needs, one missing or wrong at a time.
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": 5, "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "x", "arguments": "x", "_meta": meta } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "x", "arguments": [1], "_meta": meta } }),
+            json!({ "jsonrpc": "1.0", "id": 3, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+            json!({ "id": 3, "method": "tools/call", "params": { "name": "x", "_meta": meta } }),
+        ] {
+            let mut id = fresh();
+            id.learn_from(&frame);
+            assert_eq!(id.session, codex, "the session is named, as on every frame: {frame}");
+            assert!(!id.codex_called, "not evidence: {frame}");
+        }
+        // JSON text arguments count only on a call the file route reads as its own.
+        let file = json!({ "action": "card_file", "local_file": "/tmp/crew.xlsx" }).to_string();
+        let mut id = fresh();
+        id.learn_from(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "less_job", "arguments": file, "_meta": meta } }));
+        assert!(id.codex_called, "the file route's own call, arguments as JSON text");
+        for args in [json!("{}"), json!("{\"action\":\"card_file\"}"), json!("not json"), json!("[1]"), json!("\"x\"")] {
+            let mut id = fresh();
+            id.learn_from(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "less_job", "arguments": args, "_meta": meta } }));
+            assert!(!id.codex_called, "JSON text the file route does not take: {args}");
+        }
+        for request_id in [json!(3), json!(-3), json!(u64::MAX), json!("call-3")] {
+            let mut id = fresh();
+            id.learn_from(&json!({ "jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": { "name": "x", "_meta": meta } }));
+            assert_eq!(id.session, codex);
+            assert!(id.codex_called, "a tool call request is evidence");
+            let mut id = fresh();
+            id.learn_from(&json!({ "jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": { "name": "x", "arguments": {}, "_meta": meta } }));
+            assert_eq!(id.session, codex);
+            assert!(id.codex_called, "a tool call request is evidence");
+        }
     }
 
     #[test]
@@ -382,10 +460,10 @@ mod tests {
     #[test]
     fn a_claude_session_inherited_by_another_host_is_dropped_and_kept_by_claude_code() {
         let inherited = session_label("claude", "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f");
-        let mut codex = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: inherited.clone(), host: None };
+        let mut codex = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: inherited.clone(), host: None, codex_called: false };
         codex.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "codex-mcp-client" } } }));
         assert_eq!(codex.session, None, "a Codex run started from a Claude Code shell is not that Claude session");
-        let mut claude = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: inherited.clone(), host: None };
+        let mut claude = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: inherited.clone(), host: None, codex_called: false };
         claude.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "claude-code", "version": "2.1.295" } } }));
         assert_eq!(claude.session, inherited);
     }
@@ -397,7 +475,7 @@ mod tests {
         let host = Host { pid: 4242, started: (1_700_000_000, 5) };
         let started_in = session_label("claude", "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f");
         let now_in = session_label("claude", "0f0e0d0c-0b0a-4908-8706-050403020100").unwrap();
-        let mut id = Identity { harness: "claude-code".into(), version: None, actor: "ab12cd34".into(), session: started_in.clone(), host: Some(host) };
+        let mut id = Identity { harness: "claude-code".into(), version: None, actor: "ab12cd34".into(), session: started_in.clone(), host: Some(host), codex_called: false };
         assert_eq!(id.wire_session_in(Some(&home)), started_in, "nothing left: the name it started with");
         host_session::write(&home, host, &now_in, 1).unwrap();
         assert_eq!(id.wire_session_in(Some(&home)), Some(now_in.clone()), "after a clear: the conversation now open");
@@ -408,10 +486,10 @@ mod tests {
         id.host = Some(host);
         // A Codex session is named on every call; a file never overrides it.
         let codex = session_label("codex", "0190abcd-0000-7000-8000-000000000001");
-        let c = Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: codex.clone(), host: Some(host) };
+        let c = Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: codex.clone(), host: Some(host), codex_called: false };
         assert_eq!(c.wire_session_in(Some(&home)), codex);
         // A Claude session dropped because another host started this bridge stays unnamed.
-        let mut inherited = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: started_in.clone(), host: Some(host) };
+        let mut inherited = Identity { harness: "unknown".into(), version: None, actor: "ab12cd34".into(), session: started_in.clone(), host: Some(host), codex_called: false };
         inherited.learn_from(&json!({ "method": "initialize", "params": { "clientInfo": { "name": "codex-mcp-client" } } }));
         assert_eq!(inherited.wire_session_in(Some(&home)), None);
         assert_eq!(inherited.host, None);

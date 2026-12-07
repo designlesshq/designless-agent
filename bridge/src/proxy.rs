@@ -492,7 +492,7 @@ mod machine_header_on_the_wire {
 
     #[tokio::test]
     async fn the_session_travels_once_the_host_has_named_it_and_not_before() {
-        let mut identity = crate::identity::Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: None, host: None };
+        let mut identity = crate::identity::Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: None, host: None, codex_called: false };
         let h = sent_headers_with(&identity).await;
         assert!(!h.contains("x-designless-session"), "no session named, no header");
         assert!(h.contains("x-designless-actor: ab12cd34"), "the process still says who it is");
@@ -616,7 +616,7 @@ mod busy_answer {
     }
 
     async fn call(url: &str) -> BridgeResult<Value> {
-        let identity = crate::identity::Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: None, host: None };
+        let identity = crate::identity::Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: None, host: None, codex_called: false };
         let frame = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"less_whoami","arguments":{}}});
         forward(&Client::new(), url, &Fixed, None, &identity, &frame).await
     }
@@ -670,5 +670,410 @@ mod busy_answer {
         let err = call(&url).await.expect_err("not retried");
         assert_eq!(seen.load(Ordering::SeqCst), 1);
         assert_eq!(error_response(None, &err)["error"]["code"], -32005);
+    }
+}
+
+/// The bridge in its own process, started the way a host starts it, with an
+/// environment the test sets and nothing inherited from the shell running the
+/// tests (a test run from inside Codex or Claude Code would otherwise name
+/// that host). A stand-in desktop answers on the local socket and a stand-in
+/// server records what reaches it.
+#[cfg(all(test, unix))]
+mod a_bridge_in_its_own_process {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CHILD: &str = "DESIGNLESS_TEST_CHILD_BRIDGE";
+    const CLAUDE_ID: &str = "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f";
+    const CODEX_ID: &str = "0190abcd-0000-7000-8000-000000000001";
+
+    /// Run as a child of the test below: the bridge's own entry point.
+    #[test]
+    fn child_bridge_entry() {
+        if std::env::var_os(CHILD).is_some() {
+            crate::main().unwrap();
+        }
+    }
+
+    struct Seen {
+        head: String,
+        body: String,
+    }
+
+    impl Seen {
+        /// A header's value exactly as sent; only its name is matched without case.
+        fn header(&self, name: &str) -> Option<String> {
+            self.head.lines().find_map(|l| {
+                let (n, v) = l.split_once(':')?;
+                n.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            })
+        }
+    }
+
+    fn desktop(dir: &std::path::Path) -> std::path::PathBuf {
+        let sock = dir.join("ipc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(conn) = conn else { return };
+                std::thread::spawn(move || {
+                    let mut w = conn.try_clone().unwrap();
+                    for line in BufReader::new(conn).lines() {
+                        let Ok(line) = line else { return };
+                        let op = serde_json::from_str::<serde_json::Value>(&line).ok().and_then(|v| v["op"].as_str().map(String::from));
+                        let reply = match op.as_deref() {
+                            Some("request_access") => r#"{"op":"access_granted","userId":"u1"}"#,
+                            Some("get_token") => r#"{"op":"token","value":"t0"}"#,
+                            _ => r#"{"op":"pong"}"#,
+                        };
+                        if w.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        sock
+    }
+
+    /// A new directory only this user can open, made in one step under a name
+    /// no other run has: an existing path, or a link planted at it, is never used.
+    fn private_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        loop {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("bridge-{tag}-{}-{n}-{nanos:x}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// Writes a file that must not exist yet, so a planted link is never followed.
+    fn write_new(path: &std::path::Path, bytes: &[u8]) {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        f.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn fixtures_are_made_fresh_and_private_and_never_follow_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, b) = (private_dir("t"), private_dir("t"));
+        assert_ne!(a, b);
+        for d in [&a, &b] {
+            let md = std::fs::symlink_metadata(d).unwrap();
+            assert!(md.is_dir() && md.permissions().mode() & 0o777 == 0o700, "{}", d.display());
+        }
+        let target = a.join("target");
+        std::os::unix::fs::symlink(&target, a.join("crew.xlsx")).unwrap();
+        let planted = std::panic::catch_unwind(|| write_new(&a.join("crew.xlsx"), b"x"));
+        assert!(planted.is_err(), "a link at the path is refused");
+        assert!(!target.exists(), "and nothing was written through it");
+        let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+    }
+
+    /// The bridge's replies on the child's stdout. The test runner writes
+    /// fixed lines around them: a header, its "test ... " prefix straight
+    /// before the first reply, then "ok" and its one-line summary. Every
+    /// reply must be one complete line ending in a newline, and nothing may
+    /// follow the summary.
+    fn replies_in(stdout: &str) -> Result<Vec<serde_json::Value>, String> {
+        let head = "\nrunning 1 test\ntest proxy::a_bridge_in_its_own_process::child_bridge_entry ... ";
+        let body = stdout.strip_prefix(head).ok_or_else(|| format!("unexpected start: {stdout:?}"))?;
+        let at = body.rfind("ok\n\ntest result: ").ok_or_else(|| format!("no passing summary: {stdout:?}"))?;
+        let (replies, suffix) = body.split_at(at);
+        if !replies.is_empty() && !replies.ends_with('\n') {
+            return Err(format!("the last reply is not ended by a newline: {stdout:?}"));
+        }
+        let summary = suffix.strip_prefix("ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ").and_then(|s| s.strip_suffix("s\n\n"));
+        let (filtered, time) = summary.and_then(|s| s.split_once(" filtered out; finished in ")).ok_or_else(|| format!("unexpected runner suffix: {suffix:?}"))?;
+        let number = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+        let timed = time.split_once('.').is_some_and(|(a, b)| number(a) && number(b));
+        if !number(filtered) || !timed {
+            return Err(format!("unexpected runner suffix: {suffix:?}"));
+        }
+        replies.split_terminator('\n').map(|l| serde_json::from_str(l).map_err(|e| format!("not JSON on stdout: {l:?} ({e})"))).collect()
+    }
+
+    #[test]
+    fn stdout_is_read_whole_and_strictly() {
+        let pre = "\nrunning 1 test\ntest proxy::a_bridge_in_its_own_process::child_bridge_entry ... ";
+        let post = "ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 281 filtered out; finished in 0.01s\n\n";
+        let r = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        assert_eq!(replies_in(&format!("{pre}{r}\n{r}\n{post}")).unwrap().len(), 2);
+        assert_eq!(replies_in(&format!("{pre}{post}")).unwrap().len(), 0);
+        for bad in [
+            format!("{pre}{r}{post}"),
+            format!("{pre}{r}\n{post}stray\n"),
+            format!("{pre}{r}\n{post}{r}\n"),
+            format!("{pre}{r}\nnot json\n{post}"),
+            format!("{pre}{r}\n{}", post.replace("1 passed; 0 failed", "0 passed; 1 failed")),
+            format!("{pre}{r}\n{}", post.replace("0.01s", "fast")),
+            format!("x{pre}{r}\n{post}"),
+        ] {
+            assert!(replies_in(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Whether a frame is the file route's, read with the route's own rule.
+    fn is_file_call(frame: &serde_json::Value) -> bool {
+        crate::attached_file::call(frame).is_some()
+    }
+
+    /// What the stand-in file route answers, which the bridge hands back as the tool's text.
+    const FILE_ANSWER: &str = r#"{"columns":["Name"],"hint":"stub file answer"}"#;
+
+    /// The stand-in server's known answer to each request, so a test can
+    /// check the bridge handed back exactly this, success and all.
+    fn stub_result(rpc: &serde_json::Value) -> serde_json::Value {
+        match rpc["method"].as_str() {
+            Some("initialize") => serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": {} }, "serverInfo": { "name": "stub", "version": "1" } }),
+            Some("tools/list") => serde_json::json!({ "tools": [{ "name": "less_whoami", "inputSchema": { "type": "object" } }] }),
+            Some("tools/call") => serde_json::json!({ "content": [{ "type": "text", "text": format!("stub answer to {}", rpc["id"]) }], "isError": false }),
+            _ => serde_json::json!({}),
+        }
+    }
+
+    /// The reply the bridge must send for a request frame.
+    fn expected_result(frame: &serde_json::Value) -> serde_json::Value {
+        if is_file_call(frame) {
+            serde_json::json!({ "content": [{ "type": "text", "text": FILE_ANSWER }], "isError": false })
+        } else {
+            stub_result(frame)
+        }
+    }
+
+    fn upstream() -> (String, mpsc::Receiver<Seen>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { return };
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if conn.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    raw.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&raw).into_owned();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().to_string()))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = conn.read_exact(&mut body);
+                let body = String::from_utf8_lossy(&body).into_owned();
+                let rpc = serde_json::from_str::<serde_json::Value>(&body).ok();
+                let id = rpc.as_ref().and_then(|v| v.get("id")).filter(|i| !i.is_null()).cloned();
+                // The MCP server answers a notification with an empty 202, and
+                // anything else (the file route's form) with a JSON object.
+                let answer = match (&rpc, id) {
+                    (Some(_), None) => "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                    (rpc, id) => {
+                        let reply = match rpc {
+                            Some(rpc) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": stub_result(rpc) }).to_string(),
+                            None => FILE_ANSWER.to_string(),
+                        };
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len())
+                    }
+                };
+                let _ = conn.write_all(answer.as_bytes());
+                let _ = tx.send(Seen { head, body });
+            }
+        });
+        (url, rx)
+    }
+
+    /// Starts the bridge with only `host` added to a bare environment, sends
+    /// `frames` one at a time, and returns what reached the server for each.
+    fn run(host: &[(&str, &str)], frames: &[serde_json::Value]) -> Vec<Seen> {
+        let dir = private_dir("run");
+        let sock = desktop(&dir);
+        let (url, seen) = upstream();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["proxy::a_bridge_in_its_own_process::child_bridge_entry", "--exact", "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env(CHILD, "1")
+            .env("DESIGNLESS_BRIDGE_MODE", "anchored")
+            .env("DESIGNLESS_IPC_SOCKET", &sock)
+            .env("DESIGNLESS_MCP_URL", &url)
+            .env("DESIGNLESS_EDITOR_URL", url.replace("/mcp", "/functions/v1/less-editor"))
+            .env("DESIGNLESS_BRIDGE_LOG", "warn")
+            .envs(host.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let replies = std::thread::spawn(move || {
+            let mut raw = String::new();
+            let _ = BufReader::new(stdout).read_to_string(&mut raw);
+            raw
+        });
+        let mut out = Vec::new();
+        for frame in frames {
+            stdin.write_all(format!("{frame}\n").as_bytes()).unwrap();
+            stdin.flush().unwrap();
+            // The next request the server sees is this frame's, and nothing else.
+            let mark = marker(frame);
+            let s = seen.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{mark} never reached the server"));
+            assert!(s.head.contains(&mark) || s.body.contains(&mark), "expected {mark}, the server saw: {} {}", s.head, s.body);
+            if mark.starts_with("\"method\"") {
+                let body: serde_json::Value = serde_json::from_str(&s.body).unwrap();
+                assert_eq!(&body, frame, "the frame is forwarded as it was sent");
+            }
+            out.push(s);
+        }
+        drop(stdin);
+        let status = child.wait().unwrap();
+        let stdout = replies.join().unwrap();
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "the server saw a request no frame asked for");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "the bridge exits cleanly when its input closes: {status}");
+        // Stdout is the test runner's own fixed lines around the bridge's
+        // replies, the first written straight after the runner's "test ... "
+        // prefix. Only those known lines are taken off; every line left must
+        // be exactly the JSON-RPC 2.0 reply each request is owed, in order,
+        // so a notification answered, a stray line or a wrong reply fails.
+        let want: Vec<serde_json::Value> = frames
+            .iter()
+            .filter(|f| f.get("id").is_some_and(|i| !i.is_null()))
+            .map(|f| serde_json::json!({ "jsonrpc": "2.0", "id": f["id"], "result": expected_result(f) }))
+            .collect();
+        let got = replies_in(&stdout).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got, want, "stdout holds exactly the replies owed, in order: {stdout:?}");
+        // One process, one actor, and the desktop's token as given.
+        let first = out.first().and_then(|s| s.header("x-designless-actor"));
+        for s in &out {
+            assert_eq!(s.header("authorization").as_deref(), Some("Bearer t0"), "{}", s.head);
+            if s.head.contains("/mcp ") {
+                assert_eq!(s.header("x-designless-actor"), first, "{}", s.head);
+            }
+        }
+        assert!(first.as_deref().is_some_and(|a| a.len() == 8 && a.chars().all(|c| c.is_ascii_hexdigit())), "{first:?}");
+        out
+    }
+
+    fn helper_initialize() -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "designless-uat-harness", "version": "1" } } })
+    }
+
+    fn with_codex_meta(id: u32, method: &str) -> serde_json::Value {
+        let mut f = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": { "_meta": { "x-codex-turn-metadata": { "session_id": CODEX_ID } } } });
+        if method == "tools/call" {
+            f["params"]["name"] = "less_whoami".into();
+            f["params"]["arguments"] = serde_json::json!({});
+        }
+        f
+    }
+
+    /// What identifies a frame's request at the server: the file route posts
+    /// a form to its own path; everything else carries its method.
+    fn marker(frame: &serde_json::Value) -> String {
+        if is_file_call(frame) {
+            "/less/job/card_file".to_string()
+        } else {
+            format!("\"method\":\"{}\"", frame["method"].as_str().unwrap())
+        }
+    }
+
+    /// A file call; with Codex's metadata when `codex`, its arguments as JSON text when `text`.
+    fn card_file(id: u32, dir: &std::path::Path, codex: bool, text: bool) -> serde_json::Value {
+        let path = dir.join(format!("crew-{id}-{codex}-{text}.xlsx"));
+        if !path.exists() {
+            write_new(&path, &[0x50, 0x4b, 0x03, 0x04, b'x']);
+        }
+        let args = serde_json::json!({ "action": "card_file", "local_file": path.to_str().unwrap() });
+        let mut f = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "less_job", "arguments": if text { serde_json::Value::String(args.to_string()) } else { args } } });
+        if codex {
+            f["params"]["_meta"] = serde_json::json!({ "x-codex-turn-metadata": { "session_id": CODEX_ID } });
+        }
+        f
+    }
+
+    #[test]
+    fn the_file_route_names_the_helper_by_its_host_literally() {
+        let files = private_dir("files");
+        for (host, vars) in [
+            // A Codex variable that is not a session id does not outrank a real Claude Code session.
+            ("claude-code", vec![("CLAUDE_CODE_SESSION_ID", CLAUDE_ID), ("CODEX_THREAD_ID", "not a session")]),
+            ("codex", vec![("CLAUDE_CODE_SESSION_ID", CLAUDE_ID), ("CODEX_THREAD_ID", CODEX_ID)]),
+            ("unknown", vec![]),
+        ] {
+            let seen = run(&vars, &[helper_initialize(), card_file(2, &files, false, false)]);
+            let actor = seen[0].header("x-designless-actor").unwrap();
+            let sent = seen[1].header("x-designless-actor").unwrap();
+            let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+            assert_eq!(sent["harness"], host, "{sent}");
+            assert_eq!(sent["id"], format!("{host}:{actor}"), "{sent}");
+            assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some(if host == "unknown" { "unknown/1" } else { host }));
+        }
+        // Codex's own file call, its arguments as JSON text or as an object,
+        // names Codex on that same request.
+        let codex = crate::identity::session_label("codex", CODEX_ID).unwrap();
+        for text in [true, false] {
+            let seen = run(&[("CLAUDE_CODE_SESSION_ID", CLAUDE_ID)], &[helper_initialize(), card_file(2, &files, true, text)]);
+            let actor = seen[0].header("x-designless-actor").unwrap();
+            let sent: serde_json::Value = serde_json::from_str(&seen[1].header("x-designless-actor").unwrap()).unwrap();
+            assert_eq!(sent["harness"], "codex", "{sent}");
+            assert_eq!(sent["id"], format!("codex:{actor}"), "{sent}");
+            assert_eq!(sent["session"], codex, "{sent}");
+        }
+        // A file call whose id is 1.0 is still uploaded, as on main, but is not
+        // a request the harness check accepts, so the name stays Claude Code's.
+        let mut odd = card_file(9, &files, true, false);
+        odd["id"] = serde_json::json!(1.0);
+        let seen = run(&[("CLAUDE_CODE_SESSION_ID", CLAUDE_ID)], &[helper_initialize(), odd]);
+        assert!(seen[1].head.starts_with("POST /functions/v1/less-editor/less/job/card_file "), "{}", seen[1].head);
+        let sent: serde_json::Value = serde_json::from_str(&seen[1].header("x-designless-actor").unwrap()).unwrap();
+        assert_eq!(sent["harness"], "claude-code", "{sent}");
+        assert_eq!(sent["session"], codex, "the session is named as on main: {sent}");
+        let _ = std::fs::remove_dir_all(&files);
+    }
+
+    fn codex_notification() -> serde_json::Value {
+        let mut f = with_codex_meta(0, "tools/call");
+        f.as_object_mut().unwrap().remove("id");
+        f
+    }
+
+    #[test]
+    fn a_helper_under_claude_code_is_claude_code_until_codex_itself_calls_a_tool() {
+        let claude = crate::identity::session_label("claude", CLAUDE_ID).unwrap();
+        let codex = crate::identity::session_label("codex", CODEX_ID).unwrap();
+        let seen = run(&[("CLAUDE_CODE_SESSION_ID", CLAUDE_ID)], &[helper_initialize(), with_codex_meta(2, "tools/list"), codex_notification(), with_codex_meta(3, "tools/call")]);
+        assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some("claude-code"), "{}", seen[0].head);
+        assert_eq!(seen[0].header("x-designless-session"), Some(claude));
+        // Any frame with Codex's metadata names the session, as it always has;
+        // only Codex's own tool call is evidence enough to rename the harness.
+        assert_eq!(seen[1].header("x-designless-session"), Some(codex.clone()));
+        assert_eq!(seen[1].header("x-designless-harness").as_deref(), Some("claude-code"), "{}", seen[1].head);
+        // A tool call sent as a notification is not Codex calling a tool.
+        assert_eq!(seen[2].header("x-designless-harness").as_deref(), Some("claude-code"), "{}", seen[2].head);
+        assert_eq!(seen[3].header("x-designless-harness").as_deref(), Some("codex"), "{}", seen[3].head);
+        assert_eq!(seen[3].header("x-designless-session"), Some(codex));
+    }
+
+    #[test]
+    fn a_helper_under_codex_or_no_host_is_named_from_its_own_environment() {
+        let seen = run(&[("CODEX_THREAD_ID", CODEX_ID)], &[helper_initialize()]);
+        assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some("codex"), "{}", seen[0].head);
+        assert_eq!(seen[0].header("x-designless-session"), None, "no session is invented");
+        let seen = run(&[], &[helper_initialize()]);
+        assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some("unknown/1"), "{}", seen[0].head);
+        assert_eq!(seen[0].header("x-designless-session"), None);
     }
 }

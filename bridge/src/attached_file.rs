@@ -136,9 +136,10 @@ fn multipart(name: &str, bytes: &[u8], card: &Value) -> (String, Vec<u8>) {
 fn actor(identity: &Identity) -> String {
     let session = identity.wire_session();
     let host = session.as_deref().and_then(|s| s.split(':').next()).unwrap_or("agent").to_string();
+    let harness = crate::host_session::named_harness(identity);
     let mut actor = json!({
-        "id": format!("{}:{}", identity.harness, identity.actor),
-        "harness": identity.harness,
+        "id": format!("{harness}:{}", identity.actor),
+        "harness": harness,
         "label": format!("{host}:{}", identity.actor),
     });
     if let Some(session) = session {
@@ -227,7 +228,7 @@ mod tests {
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "less_execute_tool", "arguments": { "tool_name": "less_job", "arguments": args } } })
     }
     fn identity() -> Identity {
-        Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: Some("codex:0a1b2c3d".into()), host: None }
+        Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: Some("codex:0a1b2c3d".into()), host: None, codex_called: false }
     }
     fn zip(tail: &[u8]) -> Vec<u8> {
         let mut b = ZIP_MAGIC.to_vec();
@@ -358,6 +359,29 @@ mod tests {
     }
     fn tokens() -> Tokens {
         Tokens(Arc::new(AtomicUsize::new(0)))
+    }
+
+    #[test]
+    fn the_file_route_takes_the_same_calls_it_always_has() {
+        // Routing is not the harness's business: any tool call with an id
+        // that is not null is the file route's, whatever else it carries.
+        let args = json!({ "action": "card_file", "local_file": "/tmp/crew.xlsx" });
+        for frame in [
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "jsonrpc": "2.0", "id": "c3", "method": "tools/call", "params": { "name": "less_job", "arguments": args.to_string() } }),
+            json!({ "jsonrpc": "2.0", "id": 1.0, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "jsonrpc": "2.0", "id": false, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "jsonrpc": "1.0", "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+        ] {
+            assert!(call(&frame).is_some(), "{frame}");
+        }
+        for frame in [
+            json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "jsonrpc": "2.0", "id": null, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+        ] {
+            assert!(call(&frame).is_none(), "a notification is never one: {frame}");
+        }
     }
 
     #[tokio::test]
