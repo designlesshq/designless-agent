@@ -35,8 +35,9 @@ pub struct Call {
     pub card: Value,
 }
 
-/// An argument that may arrive as an object or as JSON text.
-fn object(v: &Value) -> Option<Value> {
+/// An argument that may arrive as an object or as JSON text. The one rule
+/// for tool arguments: `identity::is_tool_call_request` reads them the same way.
+pub fn object(v: &Value) -> Option<Value> {
     match v {
         Value::Object(_) => Some(v.clone()),
         Value::String(s) => serde_json::from_str::<Value>(s).ok().filter(Value::is_object),
@@ -47,7 +48,9 @@ fn object(v: &Value) -> Option<Value> {
 /// The attached file's call, whether the tool was called by its own name or
 /// through the tool that runs another by name. A notification is never one.
 pub fn call(frame: &Value) -> Option<Call> {
-    if frame.get("method")?.as_str()? != "tools/call" || frame.get("id").is_none_or(Value::is_null) {
+    // The same request the bridge counts as a tool call everywhere else, so
+    // every file call taken here is also evidence of who is calling.
+    if !crate::identity::is_tool_call_request(frame) {
         return None;
     }
     let params = frame.get("params")?;
@@ -359,6 +362,23 @@ mod tests {
     }
     fn tokens() -> Tokens {
         Tokens(Arc::new(AtomicUsize::new(0)))
+    }
+
+    #[test]
+    fn the_file_route_takes_only_what_counts_as_a_tool_call_request() {
+        let args = json!({ "action": "card_file", "local_file": "/tmp/crew.xlsx" });
+        let ok = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } });
+        assert!(call(&ok).is_some());
+        let text = json!({ "jsonrpc": "2.0", "id": "c3", "method": "tools/call", "params": { "name": "less_job", "arguments": args.to_string() } });
+        assert!(call(&text).is_some(), "arguments as JSON text");
+        for bad in [
+            json!({ "jsonrpc": "2.0", "id": false, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "jsonrpc": "2.0", "id": 1.5, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+            json!({ "jsonrpc": "1.0", "id": 3, "method": "tools/call", "params": { "name": "less_job", "arguments": args } }),
+        ] {
+            assert!(call(&bad).is_none(), "{bad}");
+        }
     }
 
     #[tokio::test]

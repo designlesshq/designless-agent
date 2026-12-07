@@ -738,6 +738,94 @@ mod a_bridge_in_its_own_process {
         sock
     }
 
+    /// A new directory only this user can open, made in one step under a name
+    /// no other run has: an existing path, or a link planted at it, is never used.
+    fn private_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        loop {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("bridge-{tag}-{}-{n}-{nanos:x}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// Writes a file that must not exist yet, so a planted link is never followed.
+    fn write_new(path: &std::path::Path, bytes: &[u8]) {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        f.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn fixtures_are_made_fresh_and_private_and_never_follow_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, b) = (private_dir("t"), private_dir("t"));
+        assert_ne!(a, b);
+        for d in [&a, &b] {
+            let md = std::fs::symlink_metadata(d).unwrap();
+            assert!(md.is_dir() && md.permissions().mode() & 0o777 == 0o700, "{}", d.display());
+        }
+        let target = a.join("target");
+        std::os::unix::fs::symlink(&target, a.join("crew.xlsx")).unwrap();
+        let planted = std::panic::catch_unwind(|| write_new(&a.join("crew.xlsx"), b"x"));
+        assert!(planted.is_err(), "a link at the path is refused");
+        assert!(!target.exists(), "and nothing was written through it");
+        let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+    }
+
+    /// The bridge's replies on the child's stdout. The test runner writes
+    /// fixed lines around them: a header, its "test ... " prefix straight
+    /// before the first reply, then "ok" and its one-line summary. Every
+    /// reply must be one complete line ending in a newline, and nothing may
+    /// follow the summary.
+    fn replies_in(stdout: &str) -> Result<Vec<serde_json::Value>, String> {
+        let head = "\nrunning 1 test\ntest proxy::a_bridge_in_its_own_process::child_bridge_entry ... ";
+        let body = stdout.strip_prefix(head).ok_or_else(|| format!("unexpected start: {stdout:?}"))?;
+        let at = body.rfind("ok\n\ntest result: ").ok_or_else(|| format!("no passing summary: {stdout:?}"))?;
+        let (replies, suffix) = body.split_at(at);
+        if !replies.is_empty() && !replies.ends_with('\n') {
+            return Err(format!("the last reply is not ended by a newline: {stdout:?}"));
+        }
+        let summary = suffix.strip_prefix("ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ").and_then(|s| s.strip_suffix("s\n\n"));
+        let (filtered, time) = summary.and_then(|s| s.split_once(" filtered out; finished in ")).ok_or_else(|| format!("unexpected runner suffix: {suffix:?}"))?;
+        let number = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+        let timed = time.split_once('.').is_some_and(|(a, b)| number(a) && number(b));
+        if !number(filtered) || !timed {
+            return Err(format!("unexpected runner suffix: {suffix:?}"));
+        }
+        replies.split_terminator('\n').map(|l| serde_json::from_str(l).map_err(|e| format!("not JSON on stdout: {l:?} ({e})"))).collect()
+    }
+
+    #[test]
+    fn stdout_is_read_whole_and_strictly() {
+        let pre = "\nrunning 1 test\ntest proxy::a_bridge_in_its_own_process::child_bridge_entry ... ";
+        let post = "ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 281 filtered out; finished in 0.01s\n\n";
+        let r = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        assert_eq!(replies_in(&format!("{pre}{r}\n{r}\n{post}")).unwrap().len(), 2);
+        assert_eq!(replies_in(&format!("{pre}{post}")).unwrap().len(), 0);
+        for bad in [
+            format!("{pre}{r}{post}"),
+            format!("{pre}{r}\n{post}stray\n"),
+            format!("{pre}{r}\n{post}{r}\n"),
+            format!("{pre}{r}\nnot json\n{post}"),
+            format!("{pre}{r}\n{}", post.replace("1 passed; 0 failed", "0 passed; 1 failed")),
+            format!("{pre}{r}\n{}", post.replace("0.01s", "fast")),
+            format!("x{pre}{r}\n{post}"),
+        ] {
+            assert!(replies_in(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Whether a frame is the file route's, read with the route's own rule.
+    fn is_file_call(frame: &serde_json::Value) -> bool {
+        crate::attached_file::call(frame).is_some()
+    }
+
     /// What the stand-in file route answers, which the bridge hands back as the tool's text.
     const FILE_ANSWER: &str = r#"{"columns":["Name"],"hint":"stub file answer"}"#;
 
@@ -754,7 +842,7 @@ mod a_bridge_in_its_own_process {
 
     /// The reply the bridge must send for a request frame.
     fn expected_result(frame: &serde_json::Value) -> serde_json::Value {
-        if frame["params"]["arguments"]["action"] == "card_file" {
+        if is_file_call(frame) {
             serde_json::json!({ "content": [{ "type": "text", "text": FILE_ANSWER }], "isError": false })
         } else {
             stub_result(frame)
@@ -809,10 +897,7 @@ mod a_bridge_in_its_own_process {
     /// Starts the bridge with only `host` added to a bare environment, sends
     /// `frames` one at a time, and returns what reached the server for each.
     fn run(host: &[(&str, &str)], frames: &[serde_json::Value]) -> Vec<Seen> {
-        let dir = std::env::temp_dir().join(format!("bridge-child-{}-{}", std::process::id(), host.len() * 31 + frames.len()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let dir = private_dir("run");
         let sock = desktop(&dir);
         let (url, seen) = upstream();
         let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -863,16 +948,12 @@ mod a_bridge_in_its_own_process {
         // prefix. Only those known lines are taken off; every line left must
         // be exactly the JSON-RPC 2.0 reply each request is owed, in order,
         // so a notification answered, a stray line or a wrong reply fails.
-        let head = "\nrunning 1 test\ntest proxy::a_bridge_in_its_own_process::child_bridge_entry ... ";
-        let body = stdout.strip_prefix(head).unwrap_or_else(|| panic!("unexpected start of stdout: {stdout:?}"));
-        let tail = body.rfind("ok\n\ntest result: ok. 1 passed; 0 failed;").unwrap_or_else(|| panic!("the bridge's run did not pass: {stdout:?}"));
-        let lines: Vec<&str> = body[..tail].lines().collect();
         let want: Vec<serde_json::Value> = frames
             .iter()
             .filter(|f| f.get("id").is_some_and(|i| i.is_string() || i.is_i64() || i.is_u64()))
             .map(|f| serde_json::json!({ "jsonrpc": "2.0", "id": f["id"], "result": expected_result(f) }))
             .collect();
-        let got: Vec<serde_json::Value> = lines.iter().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON on stdout: {l:?} ({e})"))).collect();
+        let got = replies_in(&stdout).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(got, want, "stdout holds exactly the replies owed, in order: {stdout:?}");
         // One process, one actor, and the desktop's token as given.
         let first = out.first().and_then(|s| s.header("x-designless-actor"));
@@ -902,36 +983,54 @@ mod a_bridge_in_its_own_process {
     /// What identifies a frame's request at the server: the file route posts
     /// a form to its own path; everything else carries its method.
     fn marker(frame: &serde_json::Value) -> String {
-        if frame["params"]["arguments"]["action"] == "card_file" {
+        if is_file_call(frame) {
             "/less/job/card_file".to_string()
         } else {
             format!("\"method\":\"{}\"", frame["method"].as_str().unwrap())
         }
     }
 
-    fn card_file(id: u32, dir: &std::path::Path) -> serde_json::Value {
-        let path = dir.join("crew.xlsx");
-        std::fs::write(&path, [0x50, 0x4b, 0x03, 0x04, b'x']).unwrap();
-        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "less_job", "arguments": { "action": "card_file", "local_file": path.to_str().unwrap() } } })
+    /// A file call; with Codex's metadata when `codex`, its arguments as JSON text when `text`.
+    fn card_file(id: u32, dir: &std::path::Path, codex: bool, text: bool) -> serde_json::Value {
+        let path = dir.join(format!("crew-{id}-{codex}-{text}.xlsx"));
+        if !path.exists() {
+            write_new(&path, &[0x50, 0x4b, 0x03, 0x04, b'x']);
+        }
+        let args = serde_json::json!({ "action": "card_file", "local_file": path.to_str().unwrap() });
+        let mut f = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "less_job", "arguments": if text { serde_json::Value::String(args.to_string()) } else { args } } });
+        if codex {
+            f["params"]["_meta"] = serde_json::json!({ "x-codex-turn-metadata": { "session_id": CODEX_ID } });
+        }
+        f
     }
 
     #[test]
     fn the_file_route_names_the_helper_by_its_host_literally() {
-        let files = std::env::temp_dir().join(format!("bridge-child-files-{}", std::process::id()));
-        std::fs::create_dir_all(&files).unwrap();
+        let files = private_dir("files");
         for (host, vars) in [
             // A Codex variable that is not a session id does not outrank a real Claude Code session.
             ("claude-code", vec![("CLAUDE_CODE_SESSION_ID", CLAUDE_ID), ("CODEX_THREAD_ID", "not a session")]),
             ("codex", vec![("CLAUDE_CODE_SESSION_ID", CLAUDE_ID), ("CODEX_THREAD_ID", CODEX_ID)]),
             ("unknown", vec![]),
         ] {
-            let seen = run(&vars, &[helper_initialize(), card_file(2, &files)]);
+            let seen = run(&vars, &[helper_initialize(), card_file(2, &files, false, false)]);
             let actor = seen[0].header("x-designless-actor").unwrap();
             let sent = seen[1].header("x-designless-actor").unwrap();
             let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
             assert_eq!(sent["harness"], host, "{sent}");
             assert_eq!(sent["id"], format!("{host}:{actor}"), "{sent}");
             assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some(if host == "unknown" { "unknown/1" } else { host }));
+        }
+        // Codex's own file call, its arguments as JSON text or as an object,
+        // names Codex on that same request.
+        let codex = crate::identity::session_label("codex", CODEX_ID).unwrap();
+        for text in [true, false] {
+            let seen = run(&[("CLAUDE_CODE_SESSION_ID", CLAUDE_ID)], &[helper_initialize(), card_file(2, &files, true, text)]);
+            let actor = seen[0].header("x-designless-actor").unwrap();
+            let sent: serde_json::Value = serde_json::from_str(&seen[1].header("x-designless-actor").unwrap()).unwrap();
+            assert_eq!(sent["harness"], "codex", "{sent}");
+            assert_eq!(sent["id"], format!("codex:{actor}"), "{sent}");
+            assert_eq!(sent["session"], codex, "{sent}");
         }
         let _ = std::fs::remove_dir_all(&files);
     }

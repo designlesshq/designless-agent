@@ -88,7 +88,8 @@ pub fn session_from_frame(frame: &Value) -> Option<String> {
 /// checked: `jsonrpc` is "2.0"; `method` is "tools/call"; `id` is a string or
 /// an integer, as JSON-RPC requires of a request; `params` is an object whose
 /// `name` is a non-empty string and whose `arguments`, when present, is an
-/// object. A notification, or a frame missing or misshaping any of these,
+/// object or JSON text holding one, as the file route reads them
+/// (`attached_file::object`); the file route takes only frames this accepts. A notification, or a frame missing or misshaping any of these,
 /// is not Codex calling a tool. (The session id in `_meta` is read and
 /// checked by `session_from_frame`.)
 pub fn is_tool_call_request(frame: &Value) -> bool {
@@ -100,7 +101,7 @@ pub fn is_tool_call_request(frame: &Value) -> bool {
         && frame.get("method").and_then(Value::as_str) == Some("tools/call")
         && id_ok
         && params.get("name").and_then(Value::as_str).is_some_and(|n| !n.is_empty())
-        && params.get("arguments").is_none_or(Value::is_object)
+        && params.get("arguments").is_none_or(|a| crate::attached_file::object(a).is_some())
 }
 
 /// The host whose session `session_id` is, read from the variables a process
@@ -399,6 +400,17 @@ mod tests {
             id.learn_from(&frame);
             assert_eq!(id.session, codex, "the session is named, as on every frame: {frame}");
             assert!(!id.codex_called, "not evidence: {frame}");
+        }
+        // Arguments the file route also takes as JSON text, an object inside.
+        for args in [json!("{\"action\":\"card_file\"}"), json!("{}")] {
+            let mut id = fresh();
+            id.learn_from(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "less_job", "arguments": args, "_meta": meta } }));
+            assert!(id.codex_called, "arguments as JSON text: {args}");
+        }
+        for args in [json!("not json"), json!("[1]"), json!("\"x\"")] {
+            let mut id = fresh();
+            id.learn_from(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "less_job", "arguments": args, "_meta": meta } }));
+            assert!(!id.codex_called, "JSON text that is not an object: {args}");
         }
         for request_id in [json!(3), json!(-3), json!(u64::MAX), json!("call-3")] {
             let mut id = fresh();
