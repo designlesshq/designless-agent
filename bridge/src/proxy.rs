@@ -703,8 +703,12 @@ mod a_bridge_in_its_own_process {
     }
 
     impl Seen {
+        /// A header's value exactly as sent; only its name is matched without case.
         fn header(&self, name: &str) -> Option<String> {
-            self.head.lines().find_map(|l| l.strip_prefix(&format!("{name}: ")).map(|v| v.trim().to_string()))
+            self.head.lines().find_map(|l| {
+                let (n, v) = l.split_once(':')?;
+                n.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            })
         }
     }
 
@@ -734,6 +738,29 @@ mod a_bridge_in_its_own_process {
         sock
     }
 
+    /// What the stand-in file route answers, which the bridge hands back as the tool's text.
+    const FILE_ANSWER: &str = r#"{"columns":["Name"],"hint":"stub file answer"}"#;
+
+    /// The stand-in server's known answer to each request, so a test can
+    /// check the bridge handed back exactly this, success and all.
+    fn stub_result(rpc: &serde_json::Value) -> serde_json::Value {
+        match rpc["method"].as_str() {
+            Some("initialize") => serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": {} }, "serverInfo": { "name": "stub", "version": "1" } }),
+            Some("tools/list") => serde_json::json!({ "tools": [{ "name": "less_whoami", "inputSchema": { "type": "object" } }] }),
+            Some("tools/call") => serde_json::json!({ "content": [{ "type": "text", "text": format!("stub answer to {}", rpc["id"]) }], "isError": false }),
+            _ => serde_json::json!({}),
+        }
+    }
+
+    /// The reply the bridge must send for a request frame.
+    fn expected_result(frame: &serde_json::Value) -> serde_json::Value {
+        if frame["params"]["arguments"]["action"] == "card_file" {
+            serde_json::json!({ "content": [{ "type": "text", "text": FILE_ANSWER }], "isError": false })
+        } else {
+            stub_result(frame)
+        }
+    }
+
     fn upstream() -> (String, mpsc::Receiver<Seen>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -749,8 +776,12 @@ mod a_bridge_in_its_own_process {
                     }
                     raw.push(byte[0]);
                 }
-                let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
-                let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                let head = String::from_utf8_lossy(&raw).into_owned();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().to_string()))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 let mut body = vec![0u8; len];
                 let _ = conn.read_exact(&mut body);
                 let body = String::from_utf8_lossy(&body).into_owned();
@@ -760,8 +791,11 @@ mod a_bridge_in_its_own_process {
                 // anything else (the file route's form) with a JSON object.
                 let answer = match (&rpc, id) {
                     (Some(_), None) => "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
-                    (_, id) => {
-                        let reply = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string();
+                    (rpc, id) => {
+                        let reply = match rpc {
+                            Some(rpc) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": stub_result(rpc) }).to_string(),
+                            None => FILE_ANSWER.to_string(),
+                        };
                         format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len())
                     }
                 };
@@ -833,8 +867,10 @@ mod a_bridge_in_its_own_process {
         let requests: Vec<_> = frames.iter().filter_map(|f| f.get("id").filter(|i| i.is_string() || i.is_i64() || i.is_u64()).cloned()).collect();
         let answered: Vec<_> = replies.iter().map(|r| r.get("id").cloned().unwrap_or(serde_json::Value::Null)).collect();
         assert_eq!(answered, requests, "stdout holds exactly the request replies: {replies:?}");
-        for r in &replies {
-            assert!(r.get("result").is_some() && r.get("error").is_none(), "{r}");
+        let expected: Vec<_> = frames.iter().filter(|f| f.get("id").is_some_and(|i| i.is_string() || i.is_i64() || i.is_u64())).map(expected_result).collect();
+        for (r, want) in replies.iter().zip(&expected) {
+            assert_eq!(r.get("error"), None, "{r}");
+            assert_eq!(r.get("result"), Some(want), "the bridge hands back the server's answer, success and all: {r}");
         }
         out
     }
