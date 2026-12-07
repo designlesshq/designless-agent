@@ -501,6 +501,28 @@ mod machine_header_on_the_wire {
         assert!(sent_headers_with(&identity).await.contains(&format!("x-designless-session: {label}")));
     }
 
+    #[tokio::test]
+    async fn a_helper_is_named_on_the_wire_by_its_host_and_only_a_codex_tool_call_moves_it() {
+        // The production path: each frame the client sends is learnt, then posted.
+        let inherited = crate::identity::session_label("claude", "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f");
+        let mut identity = crate::identity::Identity { harness: "unknown".into(), version: None, actor: "bef60331".into(), session: inherited.clone(), host: None };
+        identity.learn_from(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "designless-uat-harness", "version": "1" } } }));
+        let h = sent_headers_with(&identity).await;
+        assert!(h.contains("x-designless-harness: claude-code\r\n"), "{h}");
+        let meta = serde_json::json!({ "x-codex-turn-metadata": { "session_id": "0190abcd-0000-7000-8000-000000000001" } });
+        // A frame that is not a tool call does not get to name a Codex session.
+        identity.learn_from(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "_meta": meta } }));
+        identity.learn_from(&serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": { "_meta": meta } }));
+        assert_eq!(identity.session, inherited);
+        let h = sent_headers_with(&identity).await;
+        assert!(h.contains("x-designless-harness: claude-code\r\n"), "{h}");
+        // Codex's own tool call does.
+        identity.learn_from(&serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "less_whoami", "arguments": {}, "_meta": meta } }));
+        let h = sent_headers_with(&identity).await;
+        assert!(h.contains("x-designless-harness: codex\r\n"), "{h}");
+        assert!(h.contains("x-designless-session: codex:"), "{h}");
+    }
+
     // One test, run in order: HOME is process-wide.
     #[tokio::test]
     async fn the_file_decides_the_header_and_nothing_else_does() {

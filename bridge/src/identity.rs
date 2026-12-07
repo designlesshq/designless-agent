@@ -76,6 +76,10 @@ pub fn session_from_env() -> Option<String> {
 /// Codex gives its MCP servers no session in the environment, but names it on
 /// every tool call, in the turn metadata.
 pub fn session_from_frame(frame: &Value) -> Option<String> {
+    // Only the tool call Codex itself sends; any other frame names no session.
+    if frame.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
     let id = frame.pointer("/params/_meta/x-codex-turn-metadata/session_id")?.as_str()?;
     session_label("codex", id)
 }
