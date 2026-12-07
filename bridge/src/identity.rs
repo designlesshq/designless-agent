@@ -237,15 +237,11 @@ impl Identity {
             self.session = None;
             self.host = None;
         }
-        host_session::name_by_host(&mut self.harness, &mut self.version, self.session.as_deref());
     }
 
     /// `claude-code/2.3.1`, or `claude-code` when no version was announced.
     pub fn harness_header(&self) -> String {
-        match &self.version {
-            Some(v) if !v.is_empty() => format!("{}/{}", self.harness, v),
-            _ => self.harness.clone(),
-        }
+        host_session::harness_header_in(self, host_session::env_vars())
     }
 }
 

@@ -136,9 +136,10 @@ fn multipart(name: &str, bytes: &[u8], card: &Value) -> (String, Vec<u8>) {
 fn actor(identity: &Identity) -> String {
     let session = identity.wire_session();
     let host = session.as_deref().and_then(|s| s.split(':').next()).unwrap_or("agent").to_string();
+    let harness = crate::host_session::named_harness(identity);
     let mut actor = json!({
-        "id": format!("{}:{}", identity.harness, identity.actor),
-        "harness": identity.harness,
+        "id": format!("{harness}:{}", identity.actor),
+        "harness": harness,
         "label": format!("{host}:{}", identity.actor),
     });
     if let Some(session) = session {

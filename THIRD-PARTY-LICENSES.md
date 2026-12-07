@@ -130,7 +130,7 @@ binary (135 crates). Regenerate it whenever `bridge/Cargo.lock` changes.
 | serde | 1.0.228 | MIT OR Apache-2.0 | (no holder stated upstream) |
 | serde_core | 1.0.228 | MIT OR Apache-2.0 | (no holder stated upstream) |
 | serde_derive | 1.0.228 | MIT OR Apache-2.0 | (no holder stated upstream) |
-| serde_json | 1.0.149 | MIT OR Apache-2.0 | (no holder stated upstream) |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | (no holder stated upstream) |
 | serde_urlencoded | 0.7.1 | MIT/Apache-2.0 | Copyright (c) 2016 Anthony Ramine |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | Copyright (c) 2006-2009 Graydon Hoare |
 | sharded-slab | 0.1.7 | MIT | Copyright (c) 2019 Eliza Weisman |
