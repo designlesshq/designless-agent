@@ -694,3 +694,172 @@ mod busy_answer {
         assert_eq!(error_response(None, &err)["error"]["code"], -32005);
     }
 }
+
+/// The bridge in its own process, started the way a host starts it, with an
+/// environment the test sets and nothing inherited from the shell running the
+/// tests (a test run from inside Codex or Claude Code would otherwise name
+/// that host). A stand-in desktop answers on the local socket and a stand-in
+/// server records what reaches it.
+#[cfg(all(test, unix))]
+mod a_bridge_in_its_own_process {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CHILD: &str = "DESIGNLESS_TEST_CHILD_BRIDGE";
+    const CLAUDE_ID: &str = "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f";
+    const CODEX_ID: &str = "0190abcd-0000-7000-8000-000000000001";
+
+    /// Run as a child of the test below: the bridge's own entry point.
+    #[test]
+    fn child_bridge_entry() {
+        if std::env::var_os(CHILD).is_some() {
+            crate::main().unwrap();
+        }
+    }
+
+    struct Seen {
+        head: String,
+        body: String,
+    }
+
+    impl Seen {
+        fn header(&self, name: &str) -> Option<String> {
+            self.head.lines().find_map(|l| l.strip_prefix(&format!("{name}: ")).map(|v| v.trim().to_string()))
+        }
+    }
+
+    fn desktop(dir: &std::path::Path) -> std::path::PathBuf {
+        let sock = dir.join("ipc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(conn) = conn else { return };
+                std::thread::spawn(move || {
+                    let mut w = conn.try_clone().unwrap();
+                    for line in BufReader::new(conn).lines() {
+                        let Ok(line) = line else { return };
+                        let op = serde_json::from_str::<serde_json::Value>(&line).ok().and_then(|v| v["op"].as_str().map(String::from));
+                        let reply = match op.as_deref() {
+                            Some("request_access") => r#"{"op":"access_granted","userId":"u1"}"#,
+                            Some("get_token") => r#"{"op":"token","value":"t0"}"#,
+                            _ => r#"{"op":"pong"}"#,
+                        };
+                        if w.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        sock
+    }
+
+    fn upstream() -> (String, mpsc::Receiver<Seen>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { return };
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if conn.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    raw.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = conn.read_exact(&mut body);
+                let body = String::from_utf8_lossy(&body).into_owned();
+                let id = serde_json::from_str::<serde_json::Value>(&body).ok().map(|v| v["id"].clone()).unwrap_or_default();
+                let reply = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string();
+                let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).as_bytes());
+                let _ = tx.send(Seen { head, body });
+            }
+        });
+        (url, rx)
+    }
+
+    /// Starts the bridge with only `host` added to a bare environment, sends
+    /// `frames` one at a time, and returns what reached the server for each.
+    fn run(host: &[(&str, &str)], frames: &[serde_json::Value]) -> Vec<Seen> {
+        let dir = std::env::temp_dir().join(format!("bridge-child-{}-{}", std::process::id(), host.len() * 31 + frames.len()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let sock = desktop(&dir);
+        let (url, seen) = upstream();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["proxy::a_bridge_in_its_own_process::child_bridge_entry", "--exact", "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env(CHILD, "1")
+            .env("DESIGNLESS_BRIDGE_MODE", "anchored")
+            .env("DESIGNLESS_IPC_SOCKET", &sock)
+            .env("DESIGNLESS_MCP_URL", &url)
+            .env("DESIGNLESS_BRIDGE_LOG", "warn")
+            .envs(host.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut out = Vec::new();
+        for frame in frames {
+            stdin.write_all(format!("{frame}\n").as_bytes()).unwrap();
+            stdin.flush().unwrap();
+            let method = frame["method"].as_str().unwrap();
+            loop {
+                let s = seen.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{method} never reached the server"));
+                if s.body.contains(&format!("\"method\":\"{method}\"")) {
+                    out.push(s);
+                    break;
+                }
+            }
+        }
+        drop(stdin);
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    fn helper_initialize() -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "designless-uat-harness", "version": "1" } } })
+    }
+
+    fn with_codex_meta(id: u32, method: &str) -> serde_json::Value {
+        let mut f = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": { "_meta": { "x-codex-turn-metadata": { "session_id": CODEX_ID } } } });
+        if method == "tools/call" {
+            f["params"]["name"] = "less_whoami".into();
+            f["params"]["arguments"] = serde_json::json!({});
+        }
+        f
+    }
+
+    #[test]
+    fn a_helper_under_claude_code_is_claude_code_until_codex_itself_calls_a_tool() {
+        let claude = crate::identity::session_label("claude", CLAUDE_ID).unwrap();
+        let codex = crate::identity::session_label("codex", CODEX_ID).unwrap();
+        let seen = run(&[("CLAUDE_CODE_SESSION_ID", CLAUDE_ID)], &[helper_initialize(), with_codex_meta(3, "tools/call")]);
+        assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some("claude-code"), "{}", seen[0].head);
+        assert_eq!(seen[0].header("x-designless-session"), Some(claude));
+        assert_eq!(seen[1].header("x-designless-harness").as_deref(), Some("codex"), "{}", seen[1].head);
+        assert_eq!(seen[1].header("x-designless-session"), Some(codex));
+    }
+
+    #[test]
+    fn a_helper_under_codex_or_no_host_is_named_from_its_own_environment() {
+        let seen = run(&[("CODEX_THREAD_ID", CODEX_ID)], &[helper_initialize()]);
+        assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some("codex"), "{}", seen[0].head);
+        assert_eq!(seen[0].header("x-designless-session"), None, "no session is invented");
+        let seen = run(&[], &[helper_initialize()]);
+        assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some("unknown/1"), "{}", seen[0].head);
+        assert_eq!(seen[0].header("x-designless-session"), None);
+    }
+}
