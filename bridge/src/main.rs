@@ -42,6 +42,7 @@ mod measure;
 mod paths;
 mod proxy;
 mod picture;
+mod workspace;
 
 fn main() -> Result<()> {
     // The plugin's hooks and its live watcher are subcommands of this binary,

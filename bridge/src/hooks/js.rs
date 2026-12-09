@@ -301,13 +301,6 @@ pub fn stringify(v: &J) -> String {
     out
 }
 
-/// `JSON.stringify(v, null, 2)`
-pub fn stringify_pretty(v: &J) -> String {
-    let mut out = String::new();
-    write_json(&mut out, v, Some(2), 0);
-    out
-}
-
 /// A property key that JavaScript orders before every other key: a canonical
 /// array index.
 fn index_key(k: &str) -> Option<u64> {
@@ -434,11 +427,6 @@ pub fn trim(s: &str) -> &str {
 /// An ASCII `\w` character.
 pub fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
-}
-
-/// The length JavaScript reports: UTF-16 code units.
-pub fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
 }
 
 /// `s.slice(0, n)`, counted in UTF-16 code units. A cut through a surrogate
@@ -884,12 +872,6 @@ mod tests {
     #[test]
     fn strings_escape_as_json_stringify_does() {
         assert_eq!(stringify(&J::Str("a\"b\\c\n\u{7}\u{1f}é".into())), "\"a\\\"b\\\\c\\n\\u0007\\u001fé\"");
-    }
-
-    #[test]
-    fn pretty_matches_two_space_indent() {
-        let v = obj(vec![("a", J::Num(1.0)), ("b", J::Null)]);
-        assert_eq!(stringify_pretty(&v), "{\n  \"a\": 1,\n  \"b\": null\n}");
     }
 
     #[test]

@@ -16,11 +16,6 @@
         "command": "/bin/sh ./bin/designless hook canvas-drain-check",
         "loop_limit": 3
       }
-    ],
-    "afterMCPExecution": [
-      {
-        "command": "/bin/sh ./bin/designless hook compose-epilogue"
-      }
     ]
   }
 }

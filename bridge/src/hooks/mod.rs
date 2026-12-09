@@ -22,12 +22,11 @@ mod watch;
 use std::io::{Read, Write};
 
 /// The event hooks, by the names the host configuration uses.
-pub const HOOKS: [&str; 6] = [
+pub const HOOKS: [&str; 5] = [
     "session-start-inbox",
     "canvas-wake",
     "canvas-drain-check",
     "canvas-arm-watch",
-    "compose-epilogue",
     "conversation-end",
 ];
 
@@ -88,7 +87,6 @@ pub fn run_hook(name: Option<&str>) -> i32 {
                 "canvas-wake" => events::canvas_wake(&raw, &env).await,
                 "canvas-drain-check" => events::drain_check(&raw, &env).await,
                 "canvas-arm-watch" => events::arm_watch(&raw, &env).await,
-                "compose-epilogue" => events::compose_epilogue(&raw, &env).await,
                 "conversation-end" => host_event::conversation_end(&raw).await,
                 _ => None,
             }
@@ -113,4 +111,35 @@ pub fn run_watch(args: &[String]) -> i32 {
     .ok()
     .flatten()
     .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HOOKS;
+
+    /// What was made for a workspace lives on the server, which answers it
+    /// when a session starts there. The plugin writes no note in the
+    /// person's folder and reads none: no hook for it, in any host's wiring.
+    #[test]
+    fn the_plugin_keeps_no_note_in_the_persons_folder() {
+        assert!(!HOOKS.contains(&"compose-epilogue"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for wiring in ["hooks/hooks.json", "hooks/cursor.hooks.json"] {
+            let text = std::fs::read_to_string(root.join(wiring)).unwrap();
+            assert!(!text.contains("compose-epilogue"), "{wiring} still runs the folder note");
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.file_name().is_some_and(|n| n != "mod.rs") {
+                    let text = std::fs::read_to_string(&p).unwrap_or_default();
+                    assert!(!text.contains("compose-epilogue.json"), "{} reads or writes the folder note", p.display());
+                }
+            }
+        }
+    }
 }

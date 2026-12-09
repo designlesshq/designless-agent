@@ -181,6 +181,11 @@ async fn post_once(
     if let Some(machine) = crate::machine::header_value() {
         req = req.header(crate::machine::HEADER, machine);
     }
+    // Which workspace (workspace.rs): a one-way fingerprint of the folder,
+    // never the folder. A fact only; the server decides what it means.
+    if let Some(workspace) = crate::workspace::header_value() {
+        req = req.header(crate::workspace::HEADER, workspace);
+    }
     let res = req
         // MCP Streamable HTTP transport spec requires the client to accept
         // both JSON and SSE — the server is allowed to upgrade to streaming
@@ -524,6 +529,28 @@ mod machine_header_on_the_wire {
         assert!(h.contains("x-designless-harness"), "the other facts still travel");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn the_workspace_travels_as_a_fingerprint_and_never_as_the_folder() {
+        let base = std::env::temp_dir().join(format!("bridge-ws-wire-{}", std::process::id()));
+        let folder = base.join("Clients").join("Acme Studio");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        *crate::workspace::TEST_PLACE.lock().unwrap() = Some((home.clone(), folder.clone()));
+        let h = sent_headers().await;
+        let expected = crate::workspace::header_value().expect("a folder of its own names a workspace");
+        assert!(h.contains(&format!("x-designless-workspace: {expected}")), "{h}");
+        assert!(!h.to_ascii_lowercase().contains("acme"), "the folder never travels: {h}");
+        assert!(!h.contains(&base.to_string_lossy().to_ascii_lowercase()), "nor its path: {h}");
+
+        *crate::workspace::TEST_PLACE.lock().unwrap() = Some((home.clone(), std::path::PathBuf::from("/")));
+        let h = sent_headers().await;
+        assert!(!h.contains("x-designless-workspace"), "the root names no workspace: {h}");
+        assert!(h.contains("x-designless-harness"), "the other facts still travel");
+        *crate::workspace::TEST_PLACE.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

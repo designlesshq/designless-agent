@@ -42,15 +42,6 @@
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}\"/bin/designless hook canvas-arm-watch"
           }
         ]
-      },
-      {
-        "matcher": ".*less_canvas_compose$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}\"/bin/designless hook compose-epilogue"
-          }
-        ]
       }
     ],
     "SessionEnd": [
