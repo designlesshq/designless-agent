@@ -58,8 +58,9 @@ pub async fn session_start(raw: &str, env: &Env) -> Option<String> {
         crate::host_session::on_session_start(std::path::Path::new(&env.home), session_start_source(raw).as_deref(), id);
     }
     let cwd = cwd.or_else(js::process_cwd)?;
+    let made = made_here_recently(&env.home, &cwd, js::now_ms());
     let probe = probe::probe_inbox().await;
-    Some(session_start_text(&cwd, sid.as_ref(), &probe, env, own))
+    Some(session_start_text(&cwd, sid.as_ref(), made, &probe, env, own))
 }
 
 /// Is this hook running inside one of the session's sub-agents? Claude Code
@@ -73,8 +74,20 @@ fn in_sub_agent(input: Option<&J>) -> bool {
 
 /// `own` is false inside a sub-agent: it hears what is waiting, and asks for
 /// nothing and records nothing.
-pub fn session_start_text(cwd: &str, sid: Option<&J>, probe: &Probe, env: &Env, own: bool) -> String {
+/// `made` says something was made in this folder lately (made_here_recently):
+/// with nothing waiting, it is what asks for the watcher at a session start.
+pub fn session_start_text(cwd: &str, sid: Option<&J>, made: bool, probe: &Probe, env: &Env, own: bool) -> String {
     let live = marker::is_armed(&env.home, sid, js::now_ms());
+    let want_watch = |has: bool| {
+        if has && own && js::truthy(sid) && !live {
+            // Always asked at a session start, a resumed one included; the
+            // stamp only spares the rest of this turn a second ask.
+            note_arm_ask(&env.home, sid);
+            format!(" {}", arm_line(&js::to_string(sid), env))
+        } else {
+            String::new()
+        }
+    };
     // An indeterminate probe must not read as "no waiting edits": this is the
     // moment the agent forms its picture of what is outstanding.
     if let Some(unknown) = &probe.unknown {
@@ -93,21 +106,112 @@ read the real inbox with the canvas-inbox tool (less_canvas_inbox) before treati
         note_seen(&env.home, sid, probe, &me);
     }
     if probe.count() == 0 {
-        return emit("SessionStart", REGISTER);
+        return emit("SessionStart", &format!("{REGISTER}{}", want_watch(made)));
     }
     let text = probe::summarize_inbox(&probe.sessions, cwd, probe::Opts { watcher_live: live, me, ..probe::Opts::default() });
     if text.is_empty() {
-        return emit("SessionStart", REGISTER);
+        return emit("SessionStart", &format!("{REGISTER}{}", want_watch(made)));
     }
-    // Always asked at a session start with edits waiting, a resumed one
-    // included; the stamp only spares the rest of this turn a second ask.
-    let watch = if own && js::truthy(sid) && !live {
-        note_arm_ask(&env.home, sid);
-        format!(" {}", arm_line(&js::to_string(sid), env))
-    } else {
-        String::new()
+    emit("SessionStart", &format!("Designless canvas (waiting edits): {text} {REGISTER}{}", want_watch(true)))
+}
+
+// ── where something was made ────────────────────────────────────────────────
+//
+// What was made for a workspace lives on the server, which tells a new session
+// there (workspace.rs). The one thing the session start still needs locally
+// is whether to ask for the edit watcher, and it must ask exactly where it
+// asked before: in a folder where a canvas was composed in the last two weeks.
+// So a compose leaves a stamp, holding only its time, under ~/.designless,
+// named by the folder's keyed fingerprint: nothing is written in the folder,
+// and the name says nothing about it.
+
+const MADE_HERE_FRESH_DAYS: f64 = 14.0;
+
+fn made_here_stamp(home: &str, cwd: &str) -> Option<String> {
+    let key = crate::workspace::machine_key(std::path::Path::new(home))?;
+    let folder = std::fs::canonicalize(cwd).unwrap_or_else(|_| std::path::PathBuf::from(cwd));
+    let value = crate::workspace::value_for(&key, &folder);
+    let name = value.strip_prefix("v1.")?;
+    Some(js::join(&[home, ".designless", "made-here", name]))
+}
+
+fn fresh(at: f64, now: f64) -> bool {
+    // NaN (an unreadable time) fails this.
+    (0.0..=MADE_HERE_FRESH_DAYS).contains(&((now - at) / 86_400_000.0))
+}
+
+/// Stamp `cwd` as a folder where something was made at `now`.
+pub fn note_made_here(home: &str, cwd: &str, now: f64) -> std::io::Result<()> {
+    let Some(p) = made_here_stamp(home, cwd) else { return Ok(()) };
+    if let Some(dir) = std::path::Path::new(&p).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&p, format!("{}\n", now as u64))
+}
+
+/// Was something made in `cwd` in the last two weeks? A stamp says so, or the
+/// folder note an earlier release kept there, read for this one answer and
+/// nothing else, until it ages out.
+pub fn made_here_recently(home: &str, cwd: &str, now: f64) -> bool {
+    let stamped = made_here_stamp(home, cwd)
+        .and_then(|p| js::read_utf8(&p).ok())
+        .map(|t| js::str_to_number(t.trim()))
+        .is_some_and(|at| fresh(at, now));
+    stamped || earlier_note_fresh(cwd, now)
+}
+
+/// The same test the earlier release's session start applied to its note.
+fn earlier_note_fresh(cwd: &str, now: f64) -> bool {
+    let p = js::join(&[cwd, ".designless", "compose-epilogue.json"]);
+    let Some(e) = js::read_utf8(&p).ok().and_then(|t| js::parse(&t)) else { return false };
+    if matches!(e, J::Null) {
+        return false;
+    }
+    let e = Some(&e);
+    fresh(js::date_value(js::get(e, "composed_at")), now)
+        && probe::one_line(js::get(e, "brand_slug"), 80).is_some()
+        && probe::one_line(js::get(e, "catalogue_item"), 80).is_some()
+        && matches!(js::get(e, "session_id"), Some(J::Str(s)) if is_uuid(s))
+}
+
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// Did the call state an error? Read as values, wherever the envelope carries
+/// them.
+fn errored(resp: Option<&J>) -> bool {
+    [resp, js::get(resp, "result"), js::get(resp, "tool_response")].into_iter().any(|r| {
+        matches!(r, Some(J::Obj(_)))
+            && (js::get(r, "isError") == Some(&J::Bool(true))
+                || js::get(r, "is_error") == Some(&J::Bool(true))
+                || js::truthy(js::get(r, "error")))
+    })
+}
+
+/// After a compose: stamp the folder. Prints nothing.
+pub async fn made_here(raw: &str, env: &Env) -> Option<String> {
+    let input = js::parse(raw)?;
+    let input = Some(&input);
+    let tool = js::coalesce(js::get(input, "tool_name"), js::get(input, "toolName"));
+    if js::nullish(tool) || !js::to_string(tool).ends_with("less_canvas_compose") {
+        return None;
+    }
+    let resp = js::coalesce(js::coalesce(js::get(input, "tool_response"), js::get(input, "toolResponse")), js::get(input, "result"));
+    if errored(resp) {
+        return None;
+    }
+    let cwd = match js::nonempty_str(js::get(input, "cwd")) {
+        Some(c) => c.to_string(),
+        None => js::process_cwd()?,
     };
-    emit("SessionStart", &format!("Designless canvas (waiting edits): {text} {REGISTER}{watch}"))
+    let _ = note_made_here(&env.home, &cwd, js::now_ms());
+    None
 }
 
 // ── the turn boundary ───────────────────────────────────────────────────────
@@ -794,7 +898,7 @@ mod tests {
         let out = ctx(&wake_text("/tmp", Some(&sid), &probe(&[open, held]), &e).unwrap());
         assert!(out.starts_with("Designless canvas: 1 request(s) on \"Deck\" are for this session: take them now"), "{out}");
         assert!(seen().contains(r#""sessions":[["a",1,0,7]]"#), "what was said is what is recorded: {}", seen());
-        let start = ctx(&session_start_text("/tmp", Some(&sid), &probe(&[held]), &e, true));
+        let start = ctx(&session_start_text("/tmp", Some(&sid), false, &probe(&[held]), &e, true));
         assert!(!start.contains("request(s)") && !start.contains("waiting edits"), "{start}");
     }
 
@@ -809,7 +913,7 @@ mod tests {
     // ── the session start ──
     #[test]
     fn session_start_carries_the_hint_and_never_calls_it_unreachable() {
-        let out = ctx(&session_start_text("/tmp", None, &blind("timeout after 700ms"), &env("/nowhere"), true));
+        let out = ctx(&session_start_text("/tmp", None, false, &blind("timeout after 700ms"), &env("/nowhere"), true));
         assert!(out.contains(MISSED_HINT));
         assert!(!out.contains("unreachable"));
         assert!(out.ends_with(REGISTER));
@@ -819,12 +923,119 @@ mod tests {
     fn session_start_asks_for_a_watcher_when_edits_wait_and_none_runs() {
         let h = home("ss-a");
         let probe = Probe { sessions: vec![js::obj(vec![("session_id", s("a")), ("n_artefact", J::Num(1.0)), ("title", s("Deck"))])], ..Default::default() };
-        let out = ctx(&session_start_text("/tmp", Some(&s("sid-9")), &probe, &env(&h), true));
+        let out = ctx(&session_start_text("/tmp", Some(&s("sid-9")), false, &probe, &env(&h), true));
         assert!(out.starts_with("Designless canvas (waiting edits): 1 edit(s) are waiting on the Designless app for \"Deck\"."));
         assert!(out.ends_with("remain the floor."));
         assert!(out.contains("inbox-watch --once sid-9."));
         // Nothing waiting and no memory: the register alone.
-        assert_eq!(ctx(&session_start_text("/tmp", Some(&s("sid-9")), &Probe::default(), &env(&h), true)), REGISTER);
+        assert_eq!(ctx(&session_start_text("/tmp", Some(&s("sid-9")), false, &Probe::default(), &env(&h), true)), REGISTER);
+    }
+
+    // ── the watcher ask where something was made ──
+    // Every case where the earlier release asked for the watcher at a session
+    // start because its folder note was found, pinned: the stamp must ask in
+    // each of them, and nowhere it did not.
+    const SID: &str = "sid-made";
+    fn compose_in(cwd: &str, extra: Vec<(&str, J)>) -> String {
+        let mut input = vec![
+            ("tool_name".to_string(), s("mcp__plugin_designless_less-mcp__less_canvas_compose")),
+            ("cwd".to_string(), s(cwd)),
+            ("tool_response".to_string(), js::parse(r#"{"content":[{"type":"text","text":"Composed."}]}"#).unwrap()),
+        ];
+        for (k, v) in extra {
+            js::set(&mut input, k, v);
+        }
+        js::stringify(&J::Obj(input))
+    }
+    fn made_hook(h: &str, raw: &str) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(rt.block_on(made_here(raw, &env(h))), None, "the hook prints nothing");
+    }
+    fn start_in(h: &str, cwd: &str, sid: Option<&J>, probe: &Probe, own: bool) -> String {
+        ctx(&session_start_text(cwd, sid, made_here_recently(h, cwd, js::now_ms()), probe, &env(h), own))
+    }
+    fn earlier_note(cwd: &str, composed_at: f64, session: &str) {
+        std::fs::create_dir_all(format!("{cwd}/.designless")).unwrap();
+        let rec = js::obj(vec![
+            ("composed_at", s(&js::iso_string(composed_at))),
+            ("brand_slug", s("acme")),
+            ("catalogue_item", s("hot-take-acid")),
+            ("session_id", s(session)),
+        ]);
+        std::fs::write(format!("{cwd}/.designless/compose-epilogue.json"), js::stringify(&rec)).unwrap();
+    }
+    const UUID: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn a_compose_here_asks_for_the_watcher_at_the_next_start_with_nothing_waiting() {
+        let (h, cwd) = (home("mh-a"), home("mh-a-work"));
+        assert!(!start_in(&h, &cwd, Some(&s(SID)), &Probe::default(), true).contains("inbox-watch"), "nothing made yet");
+        made_hook(&h, &compose_in(&cwd, vec![]));
+        let out = start_in(&h, &cwd, Some(&s(SID)), &Probe::default(), true);
+        assert!(out.starts_with(REGISTER) && out.contains(&format!("inbox-watch --once {SID}.")), "{out}");
+        // A board or HTML compose names no template in its arguments and still counts.
+        let (h2, cwd2) = (home("mh-a2"), home("mh-a2-work"));
+        made_hook(&h2, &compose_in(&cwd2, vec![("tool_input", js::parse(r#"{"payload":{"html":"<div/>"},"document_type":"board","job":{"job_id":"x"}}"#).unwrap())]));
+        assert!(start_in(&h2, &cwd2, Some(&s(SID)), &Probe::default(), true).contains("inbox-watch"));
+    }
+
+    #[test]
+    fn the_stamp_lives_in_the_home_folder_and_names_nothing() {
+        let (h, cwd) = (home("mh-b"), home("mh-b-work"));
+        made_hook(&h, &compose_in(&cwd, vec![]));
+        assert!(!std::path::Path::new(&format!("{cwd}/.designless")).exists(), "nothing is written in the person's folder");
+        let stamps: Vec<String> = std::fs::read_dir(format!("{h}/.designless/made-here")).unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(stamps.len(), 1);
+        assert!(stamps[0].len() == 64 && stamps[0].bytes().all(|b| b.is_ascii_hexdigit()), "{stamps:?}");
+        assert!(!stamps[0].contains("mh-b"));
+    }
+
+    #[test]
+    fn no_ask_where_none_was_asked_before() {
+        let (h, cwd) = (home("mh-c"), home("mh-c-work"));
+        made_hook(&h, &compose_in(&cwd, vec![]));
+        let none = |out: String| assert!(!out.contains("inbox-watch"), "{out}");
+        none(start_in(&h, &cwd, None, &Probe::default(), true));
+        none(start_in(&h, &cwd, Some(&s(SID)), &Probe::default(), false));
+        none(start_in(&h, &home("mh-c-other"), Some(&s(SID)), &Probe::default(), true));
+        none(start_in(&h, &cwd, Some(&s(SID)), &blind("timeout after 700ms"), true));
+        assert!(marker::arm(&h, &s("sid-live"), js::now_ms()));
+        none(start_in(&h, &cwd, Some(&s("sid-live")), &Probe::default(), true));
+        // A refused compose leaves no stamp.
+        let (h2, cwd2) = (home("mh-c2"), home("mh-c2-work"));
+        made_hook(&h2, &compose_in(&cwd2, vec![("tool_response", js::parse(r#"{"isError":true,"content":[{"type":"text","text":"nope"}]}"#).unwrap())]));
+        made_hook(&h2, &compose_in(&cwd2, vec![("tool_name", s("mcp__x__less_canvas_status"))]));
+        none(start_in(&h2, &cwd2, Some(&s(SID)), &Probe::default(), true));
+    }
+
+    #[test]
+    fn the_ask_lapses_after_two_weeks() {
+        let (h, cwd) = (home("mh-d"), home("mh-d-work"));
+        note_made_here(&h, &cwd, js::now_ms() - 13.0 * 86_400_000.0).unwrap();
+        assert!(made_here_recently(&h, &cwd, js::now_ms()));
+        note_made_here(&h, &cwd, js::now_ms() - 15.0 * 86_400_000.0).unwrap();
+        assert!(!made_here_recently(&h, &cwd, js::now_ms()));
+    }
+
+    #[test]
+    fn a_note_an_earlier_release_left_still_asks_until_it_ages_out() {
+        let (h, cwd) = (home("mh-e"), home("mh-e-work"));
+        earlier_note(&cwd, js::now_ms() - 86_400_000.0, UUID);
+        let out = start_in(&h, &cwd, Some(&s(SID)), &Probe::default(), true);
+        assert!(out.contains("inbox-watch"), "{out}");
+        assert!(!out.contains("acme") && !out.contains("hot-take-acid") && !out.contains(UUID), "the note's content is never served: {out}");
+        earlier_note(&cwd, js::now_ms() - 30.0 * 86_400_000.0, UUID);
+        assert!(!made_here_recently(&h, &cwd, js::now_ms()), "stale");
+        earlier_note(&cwd, js::now_ms(), "not-a-uuid");
+        assert!(!made_here_recently(&h, &cwd, js::now_ms()), "a note the earlier release would not serve");
+    }
+
+    #[test]
+    fn edits_waiting_still_ask_wherever_the_session_starts() {
+        let h = home("mh-f");
+        let probe = Probe { sessions: vec![js::obj(vec![("session_id", s("a")), ("n_artefact", J::Num(1.0)), ("title", s("Deck"))])], ..Default::default() };
+        assert!(start_in(&h, &home("mh-f-work"), Some(&s(SID)), &probe, true).contains("inbox-watch"));
     }
 
     // ── the stop ──

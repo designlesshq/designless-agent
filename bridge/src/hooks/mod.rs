@@ -22,11 +22,12 @@ mod watch;
 use std::io::{Read, Write};
 
 /// The event hooks, by the names the host configuration uses.
-pub const HOOKS: [&str; 5] = [
+pub const HOOKS: [&str; 6] = [
     "session-start-inbox",
     "canvas-wake",
     "canvas-drain-check",
     "canvas-arm-watch",
+    "made-here",
     "conversation-end",
 ];
 
@@ -87,6 +88,7 @@ pub fn run_hook(name: Option<&str>) -> i32 {
                 "canvas-wake" => events::canvas_wake(&raw, &env).await,
                 "canvas-drain-check" => events::drain_check(&raw, &env).await,
                 "canvas-arm-watch" => events::arm_watch(&raw, &env).await,
+                "made-here" => events::made_here(&raw, &env).await,
                 "conversation-end" => host_event::conversation_end(&raw).await,
                 _ => None,
             }
@@ -118,16 +120,21 @@ mod tests {
     use super::HOOKS;
 
     /// What was made for a workspace lives on the server, which answers it
-    /// when a session starts there. The plugin writes no note in the
-    /// person's folder and reads none: no hook for it, in any host's wiring.
+    /// when a session starts there. The plugin writes nothing in the person's
+    /// folder: the old note's hook is gone from every host's wiring, and the
+    /// compose hook that replaces it stamps the home folder (events.rs).
     #[test]
-    fn the_plugin_keeps_no_note_in_the_persons_folder() {
+    fn the_plugin_writes_no_note_in_the_persons_folder() {
         assert!(!HOOKS.contains(&"compose-epilogue"));
+        assert!(HOOKS.contains(&"made-here"));
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for wiring in ["hooks/hooks.json", "hooks/cursor.hooks.json"] {
             let text = std::fs::read_to_string(root.join(wiring)).unwrap();
             assert!(!text.contains("compose-epilogue"), "{wiring} still runs the folder note");
+            assert!(text.contains("hook made-here"), "{wiring} lost the compose stamp the watcher ask reads");
         }
+        // Only the reader of an earlier release's note (for the watcher ask,
+        // until it ages out) may name the file, and nothing writes it.
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut stack = vec![src];
         while let Some(dir) = stack.pop() {
@@ -135,10 +142,17 @@ mod tests {
                 let p = entry.unwrap().path();
                 if p.is_dir() {
                     stack.push(p);
-                } else if p.file_name().is_some_and(|n| n != "mod.rs") {
-                    let text = std::fs::read_to_string(&p).unwrap_or_default();
-                    assert!(!text.contains("compose-epilogue.json"), "{} reads or writes the folder note", p.display());
+                    continue;
                 }
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                if name == "mod.rs" || !text.contains("compose-epilogue.json") {
+                    continue;
+                }
+                assert_eq!(name, "events.rs", "{} names the folder note", p.display());
+                let production = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
+                assert_eq!(production.matches("compose-epilogue.json").count(), 1, "one reader, nothing else");
+                assert!(!production.contains("fn write_epilogue"));
             }
         }
     }
