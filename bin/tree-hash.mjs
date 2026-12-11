@@ -25,11 +25,14 @@ const INCLUDE_DIRS = [
 ]
 const INCLUDE_FILES = [
   '.agents/plugins/marketplace.json',
+  '.antigravity-plugin/plugin.json',
   '.claude-plugin/marketplace.json', '.claude-plugin/plugin.json',
   '.codex-plugin/plugin.json',
   '.cursor-plugin/marketplace.json', '.cursor-plugin/plugin.json',
   '.gitignore', '.mcp.json', '.mcp.codex.json', '.mcp.cursor.json',
-  'LICENSE', 'README.md', 'THIRD-PARTY-LICENSES.md', 'llms.txt',
+  'LICENSE', 'README.md', 'THIRD-PARTY-LICENSES.md',
+  // Antigravity reads these two only at the plugin root.
+  'hooks.json', 'llms.txt', 'mcp_config.json',
 ]
 const STAMPED_FILE = '.mcp.cursor.json'
 
