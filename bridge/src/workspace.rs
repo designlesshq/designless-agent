@@ -130,6 +130,90 @@ pub fn header_value_in(home: &Path, folder: &Path, exe: Option<&Path>) -> Option
     Some(value_for(&key, &folder))
 }
 
+// ── what the server holds ───────────────────────────────────────────────────
+//
+// Decided once, where a compose answer comes back to the proxy: the call went
+// up naming a workspace, and the server's answer carries the record it marks
+// that workspace from. Only then does the server hold what was made there.
+// Kept as its own mark, apart from the watcher's stamp (hooks/events.rs).
+
+const WRITTEN_FRESH_MS: f64 = 14.0 * 86_400_000.0;
+
+fn written_path(home: &Path, sent: &str) -> Option<PathBuf> {
+    let hex = sent.strip_prefix("v1.")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| home.join(".designless").join("workspace-written").join(hex))
+}
+
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// Is this frame a compose call?
+pub fn is_compose(frame: &serde_json::Value) -> bool {
+    frame.get("method").and_then(|m| m.as_str()) == Some("tools/call")
+        && frame.pointer("/params/name").and_then(|n| n.as_str()).is_some_and(|n| n.ends_with("less_canvas_compose"))
+}
+
+/// Does the server's answer say it wrote something it marks a workspace
+/// from? Not an error, no refusal in its text, and the read-back record of a
+/// written document.
+pub fn server_wrote(response: &serde_json::Value) -> bool {
+    let Some(result) = response.get("result").filter(|r| r.is_object()) else { return false };
+    if response.get("error").is_some_and(|e| !e.is_null())
+        || result.get("isError").and_then(|v| v.as_bool()) == Some(true)
+        || result.get("error").is_some_and(|e| !e.is_null() && e != &serde_json::Value::Bool(false))
+    {
+        return false;
+    }
+    let refused = result.get("content").and_then(|c| c.as_array()).is_some_and(|blocks| {
+        blocks.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).any(|t| {
+            let t = t.to_ascii_lowercase();
+            t.contains("nothing was written") || t.contains("manifest_conflict")
+        })
+    });
+    !refused
+        && result
+            .pointer("/_meta/workspace_memory/artefact_id")
+            .and_then(|a| a.as_str())
+            .is_some_and(is_uuid)
+}
+
+/// After a compose answer: mark the workspace the call named, when the server
+/// says it wrote. `sent` is the header value that call carried, if any.
+pub fn after_compose(home: &Path, sent: Option<&str>, frame: &serde_json::Value, response: &serde_json::Value, now: f64) {
+    let Some(path) = sent.and_then(|v| written_path(home, v)) else { return };
+    if !is_compose(frame) || !server_wrote(response) {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::write(&path, format!("{}\n", now as u64));
+}
+
+/// Does the server hold a record, written in the last two weeks, for the
+/// workspace `value` names?
+pub fn written_recently(home: &Path, value: &str, now: f64) -> bool {
+    let Some(path) = written_path(home, value) else { return false };
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    let Ok(at) = text.trim().parse::<f64>() else { return false };
+    (0.0..=WRITTEN_FRESH_MS).contains(&(now - at))
+}
+
+/// After a compose answer in this bridge's own place.
+pub fn after_compose_here(sent: Option<&str>, frame: &serde_json::Value, response: &serde_json::Value) {
+    let Some((home, _)) = place() else { return };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(f64::NAN);
+    after_compose(&home, sent, frame, response, now);
+}
+
 #[cfg(test)]
 pub static TEST_PLACE: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
 
@@ -247,6 +331,25 @@ mod tests {
         let work = scratch("bad-key-work");
         assert_eq!(header_value_in(&home, &work, None), None);
         assert_eq!(std::fs::read(key_path(&home)).unwrap(), b"short", "never overwritten");
+    }
+
+    #[test]
+    fn only_a_compose_the_server_wrote_marks_the_workspace_it_named() {
+        let home = scratch("written");
+        let sent = value_for(&[3u8; KEY_LEN], Path::new("/Users/someone/Clients/Acme"));
+        let compose = serde_json::json!({"method":"tools/call","params":{"name":"less_canvas_compose"}});
+        let wrote = serde_json::json!({"result":{"content":[],"_meta":{"workspace_memory":{"artefact_id":"11111111-2222-4333-8444-555555555555"}}}});
+        let now = 1_000_000_000_000.0;
+        let other = serde_json::json!({"method":"tools/call","params":{"name":"less_canvas_status"}});
+        after_compose(&home, Some(&sent), &other, &wrote, now);
+        after_compose(&home, None, &compose, &wrote, now);
+        after_compose(&home, Some(&sent), &compose, &serde_json::json!({"error":{"code":-1}}), now);
+        after_compose(&home, Some(&sent), &compose, &serde_json::json!({"result":{"content":[]}}), now);
+        assert!(!written_recently(&home, &sent, now), "no mark without the header, a compose and a written record");
+        after_compose(&home, Some(&sent), &compose, &wrote, now);
+        assert!(written_recently(&home, &sent, now));
+        assert!(!written_recently(&home, &sent, now + 15.0 * 86_400_000.0), "two weeks, as the server's memory");
+        assert!(!written_recently(&home, "v1.zz", now));
     }
 
     #[test]

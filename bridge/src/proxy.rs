@@ -76,12 +76,16 @@ pub async fn serve_stdio(auth: Box<dyn AuthProvider + Send + Sync>) -> Result<()
         // server's second answer is the agent's. Any other frame goes up once.
         // A file the person attached is carried as bytes, and the answer is the
         // server's (attached_file.rs).
+        // Which workspace this frame names (workspace.rs), read once, so what
+        // is decided after the answer is what was sent.
+        let workspace = crate::workspace::header_value();
+        let workspace = workspace.as_deref();
         let result = if let Some(answer) = attached_file::answer(&client, &editor, &*auth, identity, &frame).await {
             answer
         } else if measure::dry_run_compose(&frame) {
-            forward_measured(&client, &upstream, &*auth, integrity, identity, &frame).await
+            forward_measured(&client, &upstream, &*auth, integrity, identity, workspace, &frame).await
         } else {
-            forward(&client, &upstream, &*auth, integrity, identity, &frame).await
+            forward(&client, &upstream, &*auth, integrity, identity, workspace, &frame).await
         };
         if is_notification {
             if let Err(e) = result {
@@ -90,7 +94,10 @@ pub async fn serve_stdio(auth: Box<dyn AuthProvider + Send + Sync>) -> Result<()
             continue;
         }
         let response = match result {
-            Ok(v) => v,
+            Ok(v) => {
+                crate::workspace::after_compose_here(workspace, &frame, &v);
+                v
+            }
             Err(e) => error_response(id, &e),
         };
         // A canvas the answer offers is opened here, outside any sandbox the
@@ -118,9 +125,10 @@ async fn forward_measured(
     auth: &(dyn AuthProvider + Send + Sync),
     integrity: Option<&Integrity>,
     identity: &crate::identity::Identity,
+    workspace: Option<&str>,
     frame: &Value,
 ) -> BridgeResult<Value> {
-    let first = forward(client, upstream, auth, integrity, identity, &measure::asking_for_the_render(frame)).await?;
+    let first = forward(client, upstream, auth, integrity, identity, workspace, &measure::asking_for_the_render(frame)).await?;
     let Some((html, page)) = measure::render_in(&first) else {
         return Ok(measure::without_bridge(&first));
     };
@@ -128,7 +136,7 @@ async fn forward_measured(
         return Ok(measure::without_bridge(&first));
     };
     tracing::info!(ms, "layout measured by the app; the verdict is asked for");
-    match forward(client, upstream, auth, integrity, identity, &measure::carrying_the_measure(frame, &page, &slides, ms)).await {
+    match forward(client, upstream, auth, integrity, identity, workspace, &measure::carrying_the_measure(frame, &page, &slides, ms)).await {
         Ok(second) => Ok(measure::without_bridge(&second)),
         Err(e) => {
             tracing::info!(error = %e, "the verdict did not answer; the unmeasured dry run stands");
@@ -154,6 +162,7 @@ async fn post_once(
     auth: &(dyn AuthProvider + Send + Sync),
     integrity: Option<&Integrity>,
     identity: &crate::identity::Identity,
+    workspace: Option<&str>,
     frame: &Value,
 ) -> BridgeResult<reqwest::Response> {
     let bearer = auth.bearer_or_refresh().await?;
@@ -183,7 +192,7 @@ async fn post_once(
     }
     // Which workspace (workspace.rs): a one-way fingerprint of the folder,
     // never the folder. A fact only; the server decides what it means.
-    if let Some(workspace) = crate::workspace::header_value() {
+    if let Some(workspace) = workspace {
         req = req.header(crate::workspace::HEADER, workspace);
     }
     let res = req
@@ -204,9 +213,10 @@ async fn forward(
     auth: &(dyn AuthProvider + Send + Sync),
     integrity: Option<&Integrity>,
     identity: &crate::identity::Identity,
+    workspace: Option<&str>,
     frame: &Value,
 ) -> BridgeResult<Value> {
-    let mut res = post_once(client, upstream, auth, integrity, identity, frame).await?;
+    let mut res = post_once(client, upstream, auth, integrity, identity, workspace, frame).await?;
 
     // The desktop app is the token-rotation authority. On a 401, asking it
     // again (`bearer_or_refresh()` → a fresh IPC `get_token`) yields a
@@ -214,7 +224,7 @@ async fn forward(
     // race where the token expired in flight or just after it was read.
     if res.status().as_u16() == 401 {
         tracing::warn!("upstream 401 — requesting a fresh token from the desktop app and retrying once");
-        res = post_once(client, upstream, auth, integrity, identity, frame).await?;
+        res = post_once(client, upstream, auth, integrity, identity, workspace, frame).await?;
     }
 
     // A busy server that says nothing ran (a session setup out of time, or an
@@ -238,7 +248,7 @@ async fn forward(
                 tracing::warn!(status = status.as_u16(), wait_ms = wait.as_millis() as u64, "upstream busy before any tool ran; retrying once");
                 tokio::time::sleep(wait).await;
                 retried = true;
-                res = post_once(client, upstream, auth, integrity, identity, frame).await?;
+                res = post_once(client, upstream, auth, integrity, identity, workspace, frame).await?;
             }
             _ => {
                 return Err(BridgeError::UpstreamBusy { status: status.as_u16(), words: server_words(&body) });
@@ -491,7 +501,8 @@ mod machine_header_on_the_wire {
         });
         let client = Client::new();
         let frame = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
-        let _ = post_once(&client, &url, &Fixed, None, identity, &frame).await;
+        let workspace = crate::workspace::header_value();
+        let _ = post_once(&client, &url, &Fixed, None, identity, workspace.as_deref(), &frame).await;
         server.await.unwrap()
     }
 
@@ -645,7 +656,7 @@ mod busy_answer {
     async fn call(url: &str) -> BridgeResult<Value> {
         let identity = crate::identity::Identity { harness: "codex".into(), version: None, actor: "ab12cd34".into(), session: None, host: None, codex_called: false };
         let frame = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"less_whoami","arguments":{}}});
-        forward(&Client::new(), url, &Fixed, None, &identity, &frame).await
+        forward(&Client::new(), url, &Fixed, None, &identity, None, &frame).await
     }
 
     #[tokio::test]

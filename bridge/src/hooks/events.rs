@@ -115,7 +115,8 @@ pub async fn session_start(raw: &str, env: &Env) -> Option<String> {
     let cwd = cwd.or_else(js::process_cwd)?;
     let now = js::now_ms();
     let made = made_here_recently(&env.home, &cwd, now);
-    let memory = earlier_memory(&env.home, &cwd, now);
+    let exe = std::env::current_exe().ok();
+    let memory = earlier_memory(&env.home, &cwd, now, exe.as_deref());
     let probe = probe::probe_inbox().await;
     Some(session_start_text(&cwd, sid.as_ref(), made, memory, &probe, env, own))
 }
@@ -233,11 +234,16 @@ fn stamped_recently(home: &str, cwd: &str, now: f64) -> bool {
 }
 
 /// The earlier release's words for this folder, kept as the fallback. The
-/// server now tells a new session what was made in a workspace, in its own
-/// words, for every compose this release stamps; so a fresh stamp means the
-/// server holds the newer record and the old note is not served alongside it.
-pub fn earlier_memory(home: &str, cwd: &str, now: f64) -> Option<String> {
-    if stamped_recently(home, cwd, now) {
+/// server tells a new session what was made in a workspace, in its own words,
+/// once a compose named that workspace and the server wrote (the proxy's mark,
+/// workspace.rs); only then is the old note not served beside it. `exe` is
+/// the bridge's own executable, which decides what names a workspace exactly
+/// as it does for the header.
+pub fn earlier_memory(home: &str, cwd: &str, now: f64, exe: Option<&std::path::Path>) -> Option<String> {
+    let home_path = std::path::Path::new(home);
+    let held = crate::workspace::header_value_in(home_path, std::path::Path::new(cwd), exe)
+        .is_some_and(|v| crate::workspace::written_recently(home_path, &v, now));
+    if held {
         return None;
     }
     epilogue_line(cwd, now)
@@ -1022,7 +1028,7 @@ mod tests {
     }
     fn start_in(h: &str, cwd: &str, sid: Option<&J>, probe: &Probe, own: bool) -> String {
         let now = js::now_ms();
-        ctx(&session_start_text(cwd, sid, made_here_recently(h, cwd, now), earlier_memory(h, cwd, now), probe, &env(h), own))
+        ctx(&session_start_text(cwd, sid, made_here_recently(h, cwd, now), earlier_memory(h, cwd, now, None), probe, &env(h), own))
     }
     fn earlier_note(cwd: &str, composed_at: f64, session: &str) {
         std::fs::create_dir_all(format!("{cwd}/.designless")).unwrap();
@@ -1095,14 +1101,13 @@ mod tests {
         let out = start_in(&h, &cwd, Some(&s(SID)), &Probe::default(), true);
         assert!(out.contains("inbox-watch"), "{out}");
         // Served in the earlier release's own words, as the fallback.
-        assert_eq!(earlier_memory(&h, &cwd, js::now_ms()), epilogue_line(&cwd, js::now_ms()));
+        assert_eq!(earlier_memory(&h, &cwd, js::now_ms(), None), epilogue_line(&cwd, js::now_ms()));
         assert!(out.starts_with("Designless memory for this workspace: a canvas was composed here before.") && out.contains(UUID), "{out}");
-        // Once this release stamps a compose here, the server holds the newer
-        // record: the old note is not served beside it, and the ask still fires.
+        // The watcher's stamp alone says nothing about what the server holds:
+        // the note is still served, and the ask still fires.
         made_hook(&h, &compose_in(&cwd, vec![]));
         let out = start_in(&h, &cwd, Some(&s(SID)), &Probe::default(), true);
-        assert!(out.starts_with(REGISTER) && !out.contains("Designless memory") && !out.contains(UUID), "{out}");
-        assert!(out.contains("inbox-watch"), "{out}");
+        assert!(out.starts_with("Designless memory for this workspace") && out.contains("inbox-watch"), "{out}");
         let (h, cwd) = (home("mh-e2"), home("mh-e2-work"));
         earlier_note(&cwd, js::now_ms() - 30.0 * 86_400_000.0, UUID);
         assert!(!made_here_recently(&h, &cwd, js::now_ms()), "stale");
@@ -1136,6 +1141,101 @@ mod tests {
             let out = start_in(&h, &cwd, Some(&s(SID)), &probe, true);
             assert!(out.contains(&format!("inbox-watch --once {SID}.")), "case {i}: {out}");
         }
+    }
+
+    // ── the old note beside what the server holds ──
+    //
+    // Hidden only when that very compose sent the workspace header and the
+    // server's answer says it wrote; served for its two weeks otherwise.
+    fn compose_frame() -> serde_json::Value {
+        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"less_canvas_compose","arguments":{}}})
+    }
+    fn answer(text: &str, is_error: bool, written: bool) -> serde_json::Value {
+        let mut result = serde_json::json!({"content":[{"type":"text","text":text}],"isError":is_error});
+        if written {
+            result["_meta"] = serde_json::json!({"workspace_memory":{"artefact_id":UUID,"catalogue_item":"hot-take-acid","brand_slug":"acme"}});
+        }
+        serde_json::json!({"jsonrpc":"2.0","id":7,"result":result})
+    }
+    /// A compose run by a proxy in `proxy_cwd`, answered `resp`, then a session
+    /// start in `cwd`: what it says.
+    fn after(h: &str, proxy_cwd: &str, cwd: &str, exe: Option<&std::path::Path>, resp: serde_json::Value) -> String {
+        let home = std::path::Path::new(h);
+        let sent = crate::workspace::header_value_in(home, std::path::Path::new(proxy_cwd), exe);
+        crate::workspace::after_compose(home, sent.as_deref(), &compose_frame(), &resp, js::now_ms());
+        made_hook(h, &compose_in(cwd, vec![]));
+        let now = js::now_ms();
+        ctx(&session_start_text(cwd, Some(&s(SID)), made_here_recently(h, cwd, now), memory_in(h, cwd, exe, now), &Probe::default(), &env(h), true))
+    }
+    fn memory_in(h: &str, cwd: &str, exe: Option<&std::path::Path>, now: f64) -> Option<String> {
+        earlier_memory(h, cwd, now, exe)
+    }
+    fn shows_note(out: &str) -> bool {
+        out.starts_with("Designless memory for this workspace: a canvas was composed here before.") && out.contains(UUID)
+    }
+
+    #[test]
+    fn the_note_is_hidden_only_when_the_compose_named_the_workspace_and_the_server_wrote() {
+        let (h, cwd) = (home("wr-good"), home("wr-good-work"));
+        earlier_note(&cwd, js::now_ms(), UUID);
+        let out = after(&h, &cwd, &cwd, None, answer("Composed.", false, true));
+        assert!(out.starts_with(REGISTER) && !out.contains("Designless memory") && !out.contains(UUID), "only the server's line: {out}");
+        assert!(out.contains("inbox-watch"), "{out}");
+    }
+
+    #[test]
+    fn the_note_stays_in_the_home_folder_which_names_no_workspace() {
+        let h = home("wr-home");
+        let exe = format!("{h}/.claude/plugins/designless/bin/bridge");
+        std::fs::create_dir_all(std::path::Path::new(&exe).parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let exe = std::path::Path::new(&exe);
+        earlier_note(&h, js::now_ms(), UUID);
+        let out = after(&h, &h, &h, Some(exe), answer("Composed.", false, true));
+        assert!(shows_note(&out) && out.contains("inbox-watch"), "{out}");
+    }
+
+    #[test]
+    fn the_root_names_no_workspace_and_earns_no_mark() {
+        let h = home("wr-root");
+        after(&h, "/", "/", None, answer("Composed.", false, true));
+        assert!(!std::path::Path::new(&format!("{h}/.designless/workspace-written")).exists());
+        let now = js::now_ms();
+        assert_eq!(memory_in(&h, "/", None, now), epilogue_line("/", now));
+    }
+
+    #[test]
+    fn the_note_stays_with_a_damaged_key() {
+        let (h, cwd) = (home("wr-key"), home("wr-key-work"));
+        std::fs::create_dir_all(format!("{h}/.designless")).unwrap();
+        std::fs::write(crate::workspace::key_path(std::path::Path::new(&h)), b"short").unwrap();
+        earlier_note(&cwd, js::now_ms(), UUID);
+        let out = after(&h, &cwd, &cwd, None, answer("Composed.", false, true));
+        assert!(shows_note(&out) && out.contains("inbox-watch"), "{out}");
+    }
+
+    #[test]
+    fn the_note_stays_when_the_proxy_runs_in_another_folder() {
+        let (h, cwd, elsewhere) = (home("wr-far"), home("wr-far-work"), home("wr-far-proxy"));
+        earlier_note(&cwd, js::now_ms(), UUID);
+        let out = after(&h, &elsewhere, &cwd, None, answer("Composed.", false, true));
+        assert!(shows_note(&out) && out.contains("inbox-watch"), "{out}");
+    }
+
+    #[test]
+    fn the_note_stays_when_nothing_was_written() {
+        let (h, cwd) = (home("wr-none"), home("wr-none-work"));
+        earlier_note(&cwd, js::now_ms(), UUID);
+        let out = after(&h, &cwd, &cwd, None, answer("Nothing was written: the canvas changed.", false, false));
+        assert!(shows_note(&out) && out.contains("inbox-watch"), "{out}");
+    }
+
+    #[test]
+    fn the_note_stays_after_an_errored_compose() {
+        let (h, cwd) = (home("wr-err"), home("wr-err-work"));
+        earlier_note(&cwd, js::now_ms(), UUID);
+        let out = after(&h, &cwd, &cwd, None, answer("Refused.", true, false));
+        assert!(shows_note(&out), "{out}");
     }
 
     #[test]
