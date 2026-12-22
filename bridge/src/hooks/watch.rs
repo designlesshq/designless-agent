@@ -1394,7 +1394,7 @@ mod tests {
     const DAY: f64 = 24.0 * 60.0 * MIN;
     const TAKE_OTHERS: &str = "1 request(s) on \"Deck\" are open to any agent session, this one included: take them now with less_canvas_ops action 'claim'.";
     const TAKE_MINE: &str = "1 request(s) on \"Deck\" are for this session: take them now with less_canvas_ops action 'claim'.";
-    const LEAVE: &str = "1 request(s) on \"Deck\" are with another conversation for up to a minute, so leave them for now.";
+    const LEAVE: &str = "leave-line fixture";
 
     /// A served line pair and its list, as the server builds them.
     fn request_line(mine: Option<(&str, &str)>, others: Option<&str>, others_take: &str, valid: &str) -> String {

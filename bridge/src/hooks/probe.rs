@@ -887,6 +887,7 @@ pub fn served_take(row: &J, me: &Me, copy_age_ms: f64) -> Take {
     let valid_ms = match js::get(take, "valid_for_s") {
         Some(J::Null) => None,
         Some(J::Num(n)) if n.is_finite() && *n > 0.0 => Some(n * 1000.0),
+        // Not above zero is no list, so a copy is never stale on arrival and gone quiet.
         _ => return Take::Counted,
     };
     let list = if mine { me.name.as_deref().and_then(|name| js::get(js::get(take, "for"), name)) } else { js::get(take, "others") };

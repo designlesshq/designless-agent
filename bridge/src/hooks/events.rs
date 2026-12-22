@@ -173,9 +173,13 @@ read the real inbox with the canvas-inbox tool (less_canvas_inbox) before treati
     if probe.count() == 0 {
         return emit("SessionStart", &format!("{reg}{}", want_watch(made)));
     }
-    let text = probe::summarize_inbox(&probe.sessions, cwd, probe::Opts { watcher_live: live, copy_age_ms: probe.age_at(me.now), me, ..probe::Opts::default() });
+    let copy_age_ms = probe.age_at(me.now);
+    // A row held back as stale says nothing now, and the watcher is what
+    // brings the next copy's answer: so it is asked for.
+    let held_back = !watch::stale_rows(&probe.sessions, &me, copy_age_ms).is_empty();
+    let text = probe::summarize_inbox(&probe.sessions, cwd, probe::Opts { watcher_live: live, copy_age_ms, me, ..probe::Opts::default() });
     if text.is_empty() {
-        return emit("SessionStart", &format!("{reg}{}", want_watch(made)));
+        return emit("SessionStart", &format!("{reg}{}", want_watch(made || held_back)));
     }
     emit("SessionStart", &format!("Designless canvas (waiting edits): {text} {reg}{}", want_watch(true)))
 }
@@ -1483,7 +1487,7 @@ mod tests {
     }
 
     // ── the server's list of what each line tells its reader to take ──
-    const LEAVE: &str = "1 request(s) on \"Deck\" are with another conversation for up to a minute, so leave them for now.";
+    const LEAVE: &str = "leave-line fixture";
     const TAKE_OTHERS: &str = "1 request(s) on \"Deck\" are open to any agent session, this one included: take them now with less_canvas_ops action 'claim'.";
     /// A row with request 8, offered as given, and `extra` raw JSON fields.
     fn take_row(to: Option<&str>, until: Option<f64>, declined: &str, extra: &str) -> J {
@@ -1601,5 +1605,37 @@ mod tests {
         assert!(out.contains(TAKE_OTHERS), "{out}");
         assert_eq!(seen_sessions(&h, "sess-leave"), r#"[["a",1,0,8]]"#);
         assert_eq!(notified_text("/tmp", Some(&sid), &take, &e), None, "once");
+    }
+
+    #[test]
+    fn a_session_that_starts_on_a_stale_copy_is_asked_for_the_watcher() {
+        let now = js::now_ms();
+        let stale_row = || take_row(Some("codex:9f8e7d6c"), Some(now - 10_000.0), "[]", &others_line(LEAVE, "[]", "60"));
+        let edit = js::obj(vec![("session_id", s("b")), ("n_artefact", J::Num(1.0)), ("title", s("Other"))]);
+        let sid = s("sess-stale-start");
+        let ask = |h: &str| format!(" {}", arm_line("sess-stale-start", &env(h)));
+        // With other start text: the edit is said, and the watcher asked for.
+        let h = home("stale-start-a");
+        let p = Probe { sessions: vec![stale_row(), edit], age_ms: 70_000.0, ..Default::default() };
+        let out = ctx(&session_start_text("/tmp", Some(&sid), false, None, &p, &env(&h), true));
+        assert!(out.starts_with("Designless canvas (waiting edits): 1 edit(s) are waiting"), "{out}");
+        assert!(out.ends_with(&ask(&h)) && !out.contains("request(s)") && !out.contains(LEAVE), "{out}");
+        // With nothing else to say: still asked, word for word, and nothing recorded.
+        let h = home("stale-start-b");
+        let p = Probe { sessions: vec![stale_row()], age_ms: 70_000.0, ..Default::default() };
+        assert_eq!(ctx(&session_start_text("/tmp", Some(&sid), false, None, &p, &env(&h), true)), format!("{REGISTER}{}", ask(&h)));
+        assert_eq!(seen_sessions(&h, "sess-stale-start"), "[]");
+        // A watcher already running: no ask.
+        let h = home("stale-start-c");
+        assert!(marker::arm(&h, &sid, js::now_ms()));
+        assert_eq!(ctx(&session_start_text("/tmp", Some(&sid), false, None, &p, &env(&h), true)), REGISTER);
+        // An empty inbox in a folder with no canvas still asks nothing, as before.
+        let h = home("stale-start-d");
+        assert_eq!(ctx(&session_start_text("/tmp", Some(&sid), false, None, &Probe::default(), &env(&h), true)), REGISTER);
+        // The same row on a fresh copy says its line and asks nothing more than before.
+        let h = home("stale-start-e");
+        let fresh = Probe { sessions: vec![take_row(Some("codex:9f8e7d6c"), Some(now + 50_000.0), "[]", &others_line(LEAVE, "[]", "60"))], ..Default::default() };
+        let out = ctx(&session_start_text("/tmp", Some(&sid), false, None, &fresh, &env(&h), true));
+        assert!(out.contains(LEAVE), "{out}");
     }
 }
