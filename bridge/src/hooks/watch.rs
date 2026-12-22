@@ -114,12 +114,21 @@ fn newest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 /// Per canvas, what it holds for this session, as a value that changes only
 /// when that work does. Canvases holding nothing for it are absent: items only
 /// the user can act on, edits already in an agent's hands, and requests and
-/// notes offered to another session.
+/// notes offered to another session. Read as a copy made this moment.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn work_of(sessions: &[J], me: &Me) -> Vec<(String, Work)> {
+    work_of_copy(sessions, me, 0.0)
+}
+
+/// `work_of` for a copy `copy_age_ms` old. Where the server lists the
+/// requests its printed line tells this session to take, those are its
+/// requests, and no clock decides; a copy older than its list counts none.
+pub fn work_of_copy(sessions: &[J], me: &Me, copy_age_ms: f64) -> Vec<(String, Work)> {
     let mut rows: Vec<(String, Work)> = sessions
         .iter()
         .filter_map(|s| {
             let n = |k: &str| js::num_or_zero(js::get(Some(s), k));
+            let take = probe::pending_requests(s).map(|_| probe::served_take(s, me, copy_age_ms));
             let (untaken, seq) = match probe::pending_requests(s) {
                 // A newer server counts value edits apart from requests. Only
                 // the requests this session may take are its work, and only
@@ -127,7 +136,12 @@ pub fn work_of(sessions: &[J], me: &Me) -> Vec<(String, Work)> {
                 // another session is neither work nor news here until its
                 // window passes, and then it is both.
                 Some(requests) => {
-                    let mine: Vec<&J> = requests.iter().filter(|r| probe::open_to(r, me)).collect();
+                    // The seqs this session is told to take, as numbers.
+                    let told: Vec<Option<f64>> = match &take {
+                        Some(probe::Take::Listed(seqs)) => seqs.iter().map(|s| Some(*s)).collect(),
+                        Some(probe::Take::Stale) => Vec::new(),
+                        _ => requests.iter().filter(|r| probe::open_to(r, me)).map(|r| said(js::get(Some(r), "seq"))).collect(),
+                    };
                     // The newest value number counts every note too, whoever
                     // holds it. A server that offers notes says the newest
                     // edit apart from them, null when there is none; one that
@@ -137,8 +151,8 @@ pub fn work_of(sessions: &[J], me: &Me) -> Vec<(String, Work)> {
                     let edit = js::get(Some(s), "latest_edit_seq");
                     let says = edit.is_some() && probe::takeable_notes(s).is_some() && (!js::nullish(edit) || n("n_value_artefact") + n("n_value_undelivered") + n("n_page") <= 0.0);
                     let value = if says { said(edit) } else { said(js::get(Some(s), "latest_value_seq")) };
-                    let seq = mine.iter().map(|r| said(js::get(Some(r), "seq"))).fold(value, newest);
-                    (n("n_value_undelivered") + mine.len() as f64, seq)
+                    let seq = told.iter().copied().fold(value, newest);
+                    (n("n_value_undelivered") + told.len() as f64, seq)
                 }
                 None => {
                     let undelivered = js::get(Some(s), "n_undelivered");
@@ -167,7 +181,17 @@ pub fn work_of(sessions: &[J], me: &Me) -> Vec<(String, Work)> {
             let w = match probe::held_for(s, me) {
                 Some(takeable) => {
                     let notes = notes.min(takeable);
-                    Work { untaken: takeable - notes, notes, seq }
+                    // The server's count holds the requests it may not have
+                    // told this session to take: those leave it.
+                    let untold = match (&take, probe::pending_requests(s)) {
+                        (Some(probe::Take::Listed(seqs)), Some(requests)) => requests
+                            .iter()
+                            .filter(|r| !probe::declined_by_me(r, me) && !said(js::get(Some(r), "seq")).is_some_and(|q| seqs.contains(&q)))
+                            .count() as f64,
+                        (Some(probe::Take::Stale), Some(requests)) => requests.iter().filter(|r| !probe::declined_by_me(r, me)).count() as f64,
+                        _ => 0.0,
+                    };
+                    Work { untaken: (takeable - notes - untold).max(0.0), notes, seq }
                 }
                 None => Work { untaken, notes, seq },
             };
@@ -181,6 +205,57 @@ pub fn work_of(sessions: &[J], me: &Me) -> Vec<(String, Work)> {
         .collect();
     rows.sort_by(|a, b| js::utf16_cmp(&a.0, &b.0));
     rows
+}
+
+/// The rows of a copy older than the list beside their printed line.
+pub fn stale_rows(sessions: &[J], me: &Me, copy_age_ms: f64) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|s| probe::pending_requests(s).is_some() && probe::served_take(s, me, copy_age_ms) == probe::Take::Stale)
+        .map(|s| {
+            let id = js::get(Some(s), "session_id");
+            if js::nullish(id) {
+                String::new()
+            } else {
+                js::to_string(id)
+            }
+        })
+        .collect()
+}
+
+/// What to record as told after a copy: what it holds for this session,
+/// except that a stale row records nothing new, so what was told before it
+/// stays told and the next fresh copy wakes only for more.
+pub fn told_record(before: &[(String, Work)], now: &[(String, Work)], stale: &[String]) -> Vec<(String, Work)> {
+    if stale.is_empty() {
+        return now.to_vec();
+    }
+    let mut rows: Vec<(String, Work)> = now.iter().filter(|(id, _)| !stale.contains(id)).cloned().collect();
+    for id in stale {
+        if rows.iter().any(|(r, _)| r == id) {
+            continue;
+        }
+        let was = before.iter().find(|(b, _)| b == id).map(|(_, w)| w);
+        let is = now.iter().find(|(n, _)| n == id).map(|(_, w)| w);
+        let w = match (was, is) {
+            (Some(a), Some(b)) => Work { untaken: a.untaken.max(b.untaken), notes: a.notes.max(b.notes), seq: newest(a.seq, b.seq) },
+            (Some(w), None) | (None, Some(w)) => w.clone(),
+            (None, None) => continue,
+        };
+        rows.push((id.clone(), w));
+    }
+    rows.sort_by(|a, b| js::utf16_cmp(&a.0, &b.0));
+    rows
+}
+
+/// One copy read for this session: the work it holds now, the slice to wake
+/// on against `before`, and the record to keep as told. The hooks and the
+/// watcher both call it, so they record the same thing.
+pub fn told_of(sessions: &[J], me: &Me, copy_age_ms: f64, before: &[(String, Work)]) -> (Vec<String>, Vec<(String, Work)>) {
+    let work = work_of_copy(sessions, me, copy_age_ms);
+    let fresh = news(before, &work);
+    let record = told_record(before, &work, &stale_rows(sessions, me, copy_age_ms));
+    (fresh, record)
 }
 
 /// The canvases holding work the agent has not been told about: more of it
@@ -283,10 +358,10 @@ pub fn step(probe: &Probe, prev: &State, cwd: &str, now: f64) -> (Voice, State) 
     let healthy = prev.healthy + 1;
     let recovered = healthy >= HEALTHY_STREAK;
     let me = Me { name: prev.name.clone(), now };
-    let work = work_of(&probe.sessions, &me);
-    let fresh = news(&prev.seen, &work);
+    let copy_age_ms = probe.age_at(now);
+    let (fresh, seen) = told_of(&probe.sessions, &me, copy_age_ms, &prev.seen);
     let next = State {
-        seen: work,
+        seen,
         healthy,
         blind: if recovered { false } else { prev.blind },
         blind_since: if recovered { None } else { prev.blind_since },
@@ -296,7 +371,7 @@ pub fn step(probe: &Probe, prev: &State, cwd: &str, now: f64) -> (Voice, State) 
         return (Voice::Silent, next);
     }
     let slice = with_news(&probe.sessions, &fresh);
-    let opts = probe::Opts { include_attention: false, attn_dark: None, watcher_live: true, me };
+    let opts = probe::Opts { include_attention: false, attn_dark: None, watcher_live: true, me, copy_age_ms };
     let text = probe::summarize_inbox(&slice, cwd, opts);
     if text.is_empty() {
         return (Voice::Silent, next);
@@ -1309,5 +1384,310 @@ mod tests {
             work_of(&sessions(r#"[{"session_id":"b","n_page":"2"},{"n_artefact":1}]"#).sessions),
             vec![("".into(), Work { untaken: 1.0, notes: 0.0, seq: None }), ("b".into(), Work { untaken: 2.0, notes: 0.0, seq: None })]
         );
+    }
+
+    // ── the server's list of what each line tells its reader to take ──
+    // The server serves, beside each line, the request numbers the line tells
+    // its reader to take, and how many seconds that answer stays right. Every
+    // time below is either the server's (in the copy) or this Mac's (now, and
+    // when the copy arrived), and the Mac's may be off by days.
+    const DAY: f64 = 24.0 * 60.0 * MIN;
+    const TAKE_OTHERS: &str = "1 request(s) on \"Deck\" are open to any agent session, this one included: take them now with less_canvas_ops action 'claim'.";
+    const TAKE_MINE: &str = "1 request(s) on \"Deck\" are for this session: take them now with less_canvas_ops action 'claim'.";
+    const LEAVE: &str = "1 request(s) on \"Deck\" are with another conversation for up to a minute, so leave them for now.";
+
+    /// A served line pair and its list, as the server builds them.
+    fn request_line(mine: Option<(&str, &str)>, others: Option<&str>, others_take: &str, valid: &str) -> String {
+        let q = |v: &str| js::stringify(&J::Str(v.into()));
+        let (for_line, for_take) = match mine {
+            Some((line, list)) => (format!("{{{}:{}}}", q(ME), q(line)), format!("{{{}:{list}}}", q(ME))),
+            None => ("{}".into(), "{}".into()),
+        };
+        format!(
+            r#"{{"for":{for_line},"others":{},"take":{{"for":{for_take},"others":{others_take},"valid_for_s":{valid}}}}}"#,
+            others.map(q).unwrap_or_else(|| "null".into())
+        )
+    }
+    /// One row holding request `seq`, offered as given, with `extra` fields
+    /// (a served line, a hold) as raw JSON.
+    fn listed(seq: u32, to: Option<&str>, until: Option<f64>, declined: &[&str], extra: &str) -> Vec<J> {
+        let q = |v: Option<String>| v.map(|v| js::stringify(&J::Str(v))).unwrap_or_else(|| "null".into());
+        let declined: Vec<String> = declined.iter().map(|d| q(Some(d.to_string()))).collect();
+        let extra = if extra.is_empty() { String::new() } else { format!(",{extra}") };
+        sessions(&format!(
+            r#"[{{"session_id":"a","title":"Deck","n_artefact":1,"n_undelivered":1,"latest_seq":{seq},"n_value_artefact":0,"n_value_undelivered":0,"latest_value_seq":null,"requests":[{{"seq":{seq},"kind":"fit_slide","offered_to":{},"offered_until":{},"declined_by":[{}]}}]{extra}}}]"#,
+            q(to.map(str::to_string)),
+            q(until.map(js::iso_string)),
+            declined.join(",")
+        ))
+        .sessions
+    }
+    /// The desktop's copy as it reaches the bridge: read at `received_at` on
+    /// this Mac's clock, `age_ms` old by the desktop's own count.
+    fn copy(sessions: &[J], received_at: f64, age_ms: f64) -> Probe {
+        Probe { sessions: sessions.to_vec(), age_ms, received_at: Some(received_at), ..Default::default() }
+    }
+    /// A once-mode watcher armed `n` times in a row, each starting from the
+    /// record on disk: how many times it woke, the last wake, and the record.
+    fn arms(p: &Probe, seen: &[(String, Work)], name: Option<&str>, now: f64, n: usize) -> (usize, Option<String>, Vec<(String, Work)>) {
+        let (mut wakes, mut last, mut seen) = (0, None, seen.to_vec());
+        for _ in 0..n {
+            let st = State { seen: seen_from_json(Some(&seen_json(&seen))), name: name.map(str::to_string), ..Default::default() };
+            let (v, next) = step(p, &st, &cwd(), now);
+            if let Some(line) = wake(&v) {
+                wakes += 1;
+                last = Some(line.to_string());
+            }
+            seen = next.seen;
+        }
+        (wakes, last, seen)
+    }
+    /// What a hook records for a copy: the same call `note_seen` makes.
+    fn hook_record(p: &Probe, before: &[(String, Work)], name: Option<&str>, now: f64) -> Vec<(String, Work)> {
+        told_of(&p.sessions, &Me { name: name.map(str::to_string), now }, p.age_at(now), before).1
+    }
+    fn told(seq: f64) -> Vec<(String, Work)> {
+        vec![("a".into(), Work { untaken: 1.0, notes: 0.0, seq: Some(seq) })]
+    }
+
+    #[test]
+    fn told_to_take_by_its_own_line_is_recorded_and_wakes_once() {
+        let rows = listed(8, Some(ME), Some(T + MIN), &[], &format!(r#""request_line":{}"#, request_line(Some((TAKE_MINE, "[8]")), None, "[]", "60")));
+        let p = copy(&rows, T, 0.0);
+        let (wakes, line, seen) = arms(&p, &[], Some(ME), T, 3);
+        assert_eq!(wakes, 1);
+        assert!(line.unwrap().contains(TAKE_MINE));
+        assert_eq!(js::stringify(&seen_json(&seen)), r#"[["a",1,0,8]]"#);
+    }
+
+    #[test]
+    fn told_to_take_by_the_line_for_every_session_is_recorded_and_wakes_once() {
+        let rows = listed(7, None, None, &[], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[7]", "null")));
+        for name in [Some(ME), None] {
+            let (wakes, line, seen) = arms(&copy(&rows, T, 0.0), &[], name, T, 3);
+            assert_eq!((wakes, seen), (1, told(7.0)), "{name:?}");
+            assert!(line.unwrap().contains(TAKE_OTHERS));
+        }
+    }
+
+    #[test]
+    fn a_row_with_only_open_requests_never_goes_stale_by_age() {
+        // valid_for_s null: nothing on the row is held, so the list stands
+        // however old the copy is.
+        let rows = listed(7, None, None, &[], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[7]", "null")));
+        let p = copy(&rows, T, DAY);
+        let (wakes, line, seen) = arms(&p, &[], Some(ME), T + DAY, 3);
+        assert_eq!((wakes, seen), (1, told(7.0)));
+        assert!(line.unwrap().contains(TAKE_OTHERS));
+    }
+
+    #[test]
+    fn told_to_leave_on_a_fresh_copy_records_nothing_and_wakes_nobody_whatever_the_mac_clock_says() {
+        let rows = listed(8, Some(OTHER), Some(T + MIN), &[], &format!(r#""request_line":{}"#, request_line(None, Some(LEAVE), "[]", "60")));
+        // The Mac's clock reads the window as passed (ahead by days), as
+        // running (right), and as far off (behind): the list decides.
+        for skew in [11.0 * DAY, 0.0, -11.0 * DAY] {
+            let now = T + skew + 10_000.0;
+            let p = copy(&rows, T + skew, 0.0);
+            assert_eq!(hook_record(&p, &[], Some(ME), now), vec![], "{skew}");
+            assert_eq!(arms(&p, &[], Some(ME), now, 3), (0, None, vec![]), "{skew}");
+        }
+    }
+
+    #[test]
+    fn told_to_leave_on_a_stale_copy_says_no_take_records_nothing_and_wakes_nobody() {
+        let rows = listed(8, Some(OTHER), Some(T + MIN), &[], &format!(r#""request_line":{}"#, request_line(None, Some(LEAVE), "[]", "60")));
+        // The copy arrived 70 s ago on a clock that reads right: the window
+        // has passed by every clock, and the list is past its 60 s.
+        let p = copy(&rows, T, 0.0);
+        let now = T + 70_000.0;
+        assert_eq!(hook_record(&p, &[], Some(ME), now), vec![]);
+        assert_eq!(arms(&p, &[], Some(ME), now, 3), (0, None, vec![]));
+        let text = probe::summarize_inbox(&p.sessions, "/tmp", probe::Opts { me: Me { name: Some(ME.into()), now }, copy_age_ms: p.age_at(now), ..probe::Opts::default() });
+        assert!(!text.contains("request(s)"), "neither the stale line nor the bridge's own: {text}");
+        // What was told before a stale copy stays told.
+        assert_eq!(hook_record(&p, &told(8.0), Some(ME), now), told(8.0));
+    }
+
+    #[test]
+    fn a_declined_request_is_never_told_even_when_a_list_names_it() {
+        let rows = listed(7, None, None, &[ME], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[7]", "null")));
+        let p = copy(&rows, T, 0.0);
+        assert_eq!(hook_record(&p, &[], Some(ME), T), vec![]);
+        assert_eq!(arms(&p, &[], Some(ME), T, 3).0, 0);
+        // Another session that did not decline it is told.
+        assert_eq!(arms(&p, &[], Some(OTHER), T, 3).2, told(7.0));
+    }
+
+    #[test]
+    fn a_window_passing_while_idle_wakes_once_on_the_next_fresh_copy() {
+        let leave = listed(8, Some(OTHER), Some(T + MIN), &[], &format!(r#""request_line":{}"#, request_line(None, Some(LEAVE), "[]", "60")));
+        let take = listed(8, Some(OTHER), Some(T + MIN), &[], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[8]", "null")));
+        let first = copy(&leave, T, 0.0);
+        let mut seen = hook_record(&first, &[], Some(ME), T);
+        let mut wakes = Vec::new();
+        // The desktop keeps the same copy while the window passes, then reads
+        // the server again.
+        for (p, now) in [(&first, T + 30_000.0), (&first, T + 70_000.0), (&first, T + 100_000.0)] {
+            let (n, _, next) = arms(p, &seen, Some(ME), now, 1);
+            assert_eq!(n, 0, "no wake on the copy that says leave, fresh or stale, at {now}");
+            assert_eq!(next, vec![], "nothing told yet");
+            seen = next;
+        }
+        let fresh = copy(&take, T + 101_000.0, 0.0);
+        for _ in 0..3 {
+            let (n, line, next) = arms(&fresh, &seen, Some(ME), T + 101_000.0, 1);
+            if n > 0 {
+                wakes.push(line.unwrap());
+            }
+            seen = next;
+        }
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].contains(TAKE_OTHERS), "{}", wakes[0]);
+        assert_eq!(seen, told(8.0));
+    }
+
+    #[test]
+    fn a_hold_ending_within_the_same_second_wakes_once_on_the_next_fresh_copy() {
+        // The server read its clock 0.2 s before the hold ended: it rounds up
+        // to one second, and the next copy, read after the end, lists it.
+        let leave = listed(8, Some(OTHER), Some(T + 200.0), &[], &format!(r#""request_line":{}"#, request_line(None, Some(LEAVE), "[]", "1")));
+        let take = listed(8, Some(OTHER), Some(T + 200.0), &[], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[8]", "null")));
+        let first = copy(&leave, T, 0.0);
+        let seen = hook_record(&first, &[], Some(ME), T);
+        let (n, _, seen) = arms(&first, &seen, Some(ME), T + 1_500.0, 3);
+        assert_eq!((n, seen.clone()), (0, vec![]));
+        let (n, line, seen) = arms(&copy(&take, T + 1_600.0, 0.0), &seen, Some(ME), T + 1_600.0, 3);
+        assert_eq!((n, seen), (1, told(8.0)));
+        assert!(line.unwrap().contains(TAKE_OTHERS));
+    }
+
+    #[test]
+    fn a_list_that_is_absent_malformed_or_not_above_zero_seconds_is_counted_as_before() {
+        // Each of these is read as a server with no list: main's counting,
+        // never stale on arrival. The request is open, so it is told.
+        let open = |line: &str| listed(7, None, None, &[], &format!(r#""request_line":{line}"#));
+        let q = |v: &str| js::stringify(&J::Str(v.into()));
+        let no_take = format!(r#"{{"for":{{}},"others":{}}}"#, q(TAKE_OTHERS));
+        for line in [
+            no_take,
+            request_line(None, Some(TAKE_OTHERS), "[]", "0"),
+            request_line(None, Some(TAKE_OTHERS), "[]", "-5"),
+            request_line(None, Some(TAKE_OTHERS), "[]", r#""60""#),
+            request_line(None, Some(TAKE_OTHERS), "[]", "true"),
+            request_line(None, Some(TAKE_OTHERS), r#"["7"]"#, "60"),
+            request_line(None, Some(TAKE_OTHERS), "null", "60"),
+            format!(r#"{{"for":{{}},"others":{},"take":{{"for":{{}},"others":[]}}}}"#, q(TAKE_OTHERS)),
+            format!(r#"{{"for":{{}},"others":{},"take":[7]}}"#, q(TAKE_OTHERS)),
+        ] {
+            let rows = open(&line);
+            let p = copy(&rows, T, DAY);
+            assert_eq!(probe::served_take(&rows[0], &Me { name: Some(ME.into()), now: T + DAY }, DAY), probe::Take::Counted, "{line}");
+            let (wakes, _, seen) = arms(&p, &[], Some(ME), T + DAY, 3);
+            assert_eq!((wakes, seen), (1, told(7.0)), "{line}");
+        }
+        // An older server, without the list and without the line: the bridge's own sentence.
+        let (wakes, last, seen) = arms(&copy(&listed(7, None, None, &[], ""), T, 0.0), &[], Some(ME), T, 3);
+        assert_eq!((wakes, seen), (1, told(7.0)));
+        assert!(last.unwrap().contains(CLAIM_LINE));
+    }
+
+    #[test]
+    fn with_no_served_line_a_list_changes_nothing_in_the_watcher() {
+        // A list the server sends beside no line this session is printed.
+        let q = |v: &str| js::stringify(&J::Str(v.into()));
+        let lines = [
+            r#"{"for":{},"others":null,"take":{"for":{},"others":[],"valid_for_s":60}}"#.to_string(),
+            format!(r#"{{"for":{{}},"others":{},"take":{{"for":{{}},"others":[],"valid_for_s":60}}}}"#, q("two\nlines")),
+        ];
+        for (to, until) in [(None, None), (Some(OTHER), Some(T + MIN)), (Some(ME), Some(T + MIN))] {
+            let bare = copy(&listed(8, to, until, &[], ""), T, 0.0);
+            for line in &lines {
+                let served = copy(&listed(8, to, until, &[], &format!(r#""request_line":{line}"#)), T, 0.0);
+                for now in [T, T + 70_000.0] {
+                    for name in [Some(ME), None] {
+                        let st = as_session(name);
+                        assert_eq!(step(&served, &st, &cwd(), now), step(&bare, &st, &cwd(), now), "{to:?} {line} {now} {name:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_wake_loop_four_rows_three_arms_then_the_hold_ends() {
+        let take_line = listed(7, None, None, &[], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[7]", "null")));
+        let leave = listed(8, Some(OTHER), Some(T + MIN), &[], &format!(r#""request_line":{}"#, request_line(None, Some(LEAVE), "[]", "60")));
+        let after = listed(8, Some(OTHER), Some(T + MIN), &[], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[8]", "null")));
+        let job = listed(
+            8,
+            None,
+            None,
+            &[],
+            &format!(r#""hold":{{"state":"held","may_take":false,"n_takeable_for":{{"{MAKER}":1}},"n_takeable_others":0}},"request_line":{{"for":{{}},"others":null,"take":{{"for":{{}},"others":[],"valid_for_s":60}}}}"#),
+        );
+        let job_after = listed(8, None, None, &[], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[8]", "null")));
+        // (the copy and when it is read, the copy after the hold ends)
+        let rows: [(&str, Probe, f64, Probe); 4] = [
+            ("take line", copy(&take_line, T, 0.0), T, copy(&listed(9, None, None, &[], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[9]", "null"))), T + 2.0 * MIN, 0.0)),
+            ("fresh leave line", copy(&leave, T, 0.0), T + 10_000.0, copy(&after, T + 2.0 * MIN, 0.0)),
+            ("stale leave line", copy(&leave, T, 0.0), T + 70_000.0, copy(&after, T + 2.0 * MIN, 0.0)),
+            ("job-held row", copy(&job, T, 0.0), T + 10_000.0, copy(&job_after, T + 2.0 * MIN, 0.0)),
+        ];
+        for (what, p, now, ended) in rows {
+            // The hook at the person's turn, then three arms on the same row.
+            let seen = hook_record(&p, &[], Some(ME), now);
+            let (wakes, _, seen) = arms(&p, &seen, Some(ME), now, 3);
+            assert!(wakes <= 1, "{what}: {wakes} wakes on an unchanged row");
+            let (wakes, line, seen) = arms(&ended, &seen, Some(ME), T + 2.0 * MIN, 3);
+            assert_eq!(wakes, 1, "{what}: exactly one wake after the hold ends");
+            assert!(line.unwrap().contains(TAKE_OTHERS), "{what}");
+            assert_eq!(arms(&ended, &seen, Some(ME), T + 3.0 * MIN, 3).0, 0, "{what}: and none after it");
+        }
+    }
+
+    #[test]
+    fn a_mac_clock_days_off_either_way_wakes_once_through_a_hold_that_ends_while_idle() {
+        let leave = listed(8, Some(OTHER), Some(T + MIN), &[], &format!(r#""request_line":{}"#, request_line(None, Some(LEAVE), "[]", "60")));
+        let take = listed(8, Some(OTHER), Some(T + MIN), &[], &format!(r#""request_line":{}"#, request_line(None, Some(TAKE_OTHERS), "[8]", "null")));
+        for skew in [-11.0 * DAY, 11.0 * DAY] {
+            // Every Mac time below is the server's time plus the skew: when
+            // the copy arrived, and now. The server's own times are unchanged.
+            let mac = |t: f64| t + skew;
+            let first = copy(&leave, mac(T), 0.0);
+            let mut seen = hook_record(&first, &[], Some(ME), mac(T));
+            assert_eq!(seen, vec![], "{skew}: nothing told at the turn");
+            let mut wakes = 0;
+            for t in [T + 15_000.0, T + 45_000.0, T + 75_000.0, T + 105_000.0] {
+                let (n, _, next) = arms(&first, &seen, Some(ME), mac(t), 1);
+                wakes += n;
+                assert_eq!(next, vec![], "{skew}: nothing told before the served answer says so, at {t}");
+                seen = next;
+            }
+            assert_eq!(wakes, 0, "{skew}");
+            // The desktop's next copy, read after the hold ended, 30 s old by its own count.
+            let fresh = copy(&take, mac(T + 120_000.0), 30_000.0);
+            let (n, line, seen) = arms(&fresh, &seen, Some(ME), mac(T + 120_000.0), 3);
+            assert_eq!((n, seen), (1, told(8.0)), "{skew}");
+            assert!(line.unwrap().contains(TAKE_OTHERS), "{skew}");
+        }
+    }
+
+    #[test]
+    fn the_copys_age_is_measured_on_one_clock() {
+        let p = Probe { age_ms: 4_000.0, received_at: Some(T), ..Default::default() };
+        assert_eq!(p.age_at(T + 6_000.0), 10_000.0);
+        // The same span on a clock 11 days off either way.
+        for skew in [-11.0 * DAY, 11.0 * DAY] {
+            let q = Probe { received_at: Some(T + skew), ..p.clone() };
+            assert_eq!(q.age_at(T + skew + 6_000.0), 10_000.0, "{skew}");
+        }
+        // A clock set back after the copy arrived never makes it younger than the desktop said.
+        assert_eq!(p.age_at(T - 60_000.0), 4_000.0);
+        // The desktop's own count rides the frame; a copy it read for this answer says none.
+        assert_eq!(probe::read_frame(r#"{"op":"inbox","sessions":[],"served_by":"realtime-cache","age_ms":2500}"#).age_ms, 2_500.0);
+        for frame in [r#"{"op":"inbox","sessions":[],"served_by":"http"}"#, r#"{"op":"inbox","sessions":[],"age_ms":-1}"#, r#"{"op":"inbox","sessions":[],"age_ms":"9"}"#] {
+            assert_eq!(probe::read_frame(frame).age_ms, 0.0, "{frame}");
+        }
     }
 }
