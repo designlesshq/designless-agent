@@ -1266,9 +1266,11 @@ mod tests {
     const SERVED_ANY: &str = "1 request on \u{201c}Deck\u{201d} is open to any agent session, this one included: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.";
     const OWN_WORDS: &str = "1 request(s) on \"Deck\" are for this session: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.";
 
+    /// The server's line about a row's requests: per session, and for the rest.
+    type Served<'a> = (Vec<(String, &'a str)>, Option<&'a str>);
     /// One canvas with one request, held for `to` until far ahead when it
     /// names someone, and the server's line about it, when it serves one.
-    fn served_probe(to: Option<&str>, line: Option<(Vec<(String, &str)>, Option<&str>)>) -> Probe {
+    fn served_probe(to: Option<&str>, line: Option<Served>) -> Probe {
         let request = js::obj(vec![
             ("seq", J::Num(7.0)),
             ("kind", s("fit_slide")),
