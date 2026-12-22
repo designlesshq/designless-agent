@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "less-mcp": {
+      "command": "/bin/sh",
+      "args": ["-c", "exec /bin/sh \"$PLUGIN_ROOT/bin/designless\""]
+    }
+  }
+}
