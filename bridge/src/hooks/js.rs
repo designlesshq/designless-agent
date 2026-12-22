@@ -429,6 +429,11 @@ pub fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// The length JavaScript reports: UTF-16 code units.
+pub fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
 /// `s.slice(0, n)`, counted in UTF-16 code units. A cut through a surrogate
 /// pair drops the half JavaScript would keep as a lone surrogate, which a
 /// Rust string cannot hold.

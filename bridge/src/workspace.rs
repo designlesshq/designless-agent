@@ -59,6 +59,14 @@ pub fn value_for(key: &[u8], folder: &Path) -> String {
     format!("v1.{}", hex(&hmac_sha256(key, &msg)))
 }
 
+/// An unkeyed digest of `folder`, for a name that stays on this Mac only.
+pub fn plain_digest(folder: &Path) -> String {
+    let mut h = Sha256::new();
+    h.update(LABEL);
+    h.update(folder.as_os_str().as_encoded_bytes());
+    hex(&h.finalize())
+}
+
 /// The canonical folder, or None when it names no workspace: the root, or a
 /// folder that holds the bridge's own executable.
 pub fn workspace_folder(folder: &Path, exe: Option<&Path>) -> Option<PathBuf> {
