@@ -813,9 +813,13 @@ pub fn held_elsewhere(row: &J, me: &Me) -> bool {
 
 /// The line the server serves this session about a row's requests: its own
 /// line when the row has one for it, else the line for every other session.
-/// `None` when the row carries no served line, so the bridge keeps its own
-/// words; `Some(None)` when the server tells this session nothing.
-pub fn served_request_line<'a>(row: &'a J, me: &Me) -> Option<Option<&'a str>> {
+/// `None` when there is no line to print: the row carries none, or the server
+/// tells this session nothing. The bridge then keeps its own words, because
+/// the server judged the line at its read, and the desktop's copy of that read
+/// can be older than an offer's window: a request held for another session
+/// then, or for the members of a job when the read names no session, may be
+/// this session's to take now.
+pub fn served_request_line<'a>(row: &'a J, me: &Me) -> Option<&'a str> {
     let line = js::get(Some(row), "request_line");
     let Some(J::Obj(_)) = line else { return None };
     let text = |v: Option<&'a J>| match v {
@@ -823,7 +827,7 @@ pub fn served_request_line<'a>(row: &'a J, me: &Me) -> Option<Option<&'a str>> {
         _ => None,
     };
     let mine = me.name.as_deref().and_then(|name| text(js::get(js::get(line, "for"), name)));
-    Some(mine.or_else(|| text(js::get(line, "others"))))
+    mine.or_else(|| text(js::get(line, "others")))
 }
 
 /// Options for `summarize_inbox`.
@@ -937,12 +941,12 @@ pub fn summarize_inbox(sessions: &[J], cwd: &str, opts: Opts) -> String {
         // session is not mentioned at all.
         let pending = pending_requests(s);
         let mut open = pending.map_or(0, |r| r.iter().filter(|q| open_to(q, &opts.me)).count());
-        // Where the server serves the line, it alone says what this session is
-        // told about the requests, and the bridge relays it.
+        // Where the server serves a line for this session, the bridge relays
+        // it in place of its own sentence.
         let line = served_request_line(s, &opts.me);
         if let Some(line) = line {
-            open = usize::from(line.is_some());
-            served.extend(line);
+            open = 1;
+            served.push(line);
         }
         let edits = if pending.is_some() { n("n_value_artefact") } else { n("n_artefact") };
         if edits > 0.0 {
@@ -1834,12 +1838,24 @@ mod tests {
     }
 
     #[test]
-    fn a_served_line_of_nothing_says_nothing() {
-        // The server tells this session nothing, though the bridge's own reading
-        // of the window would have offered it: the server's word stands.
-        let rows = [held_row(0.0, vec![request(None, None)], vec![served(vec![(OTHER, FOR_ME)], None), ("recoverable", J::Bool(true))])];
+    fn a_served_line_of_nothing_falls_back_to_the_bridges_own_words() {
+        // The desktop's copy was read while the offer to another session ran;
+        // its window has passed since, so main told this session to take it.
+        let lapsed = [held_row(0.0, vec![request(Some(OTHER), at(T - 1.0))], vec![served(vec![(OTHER, FOR_ME)], None)])];
+        assert_eq!(said_to(Some(ME), &lapsed, true), format!("1 {CLAIM_LINE}"));
+        assert_eq!(said_to(Some(ME), &lapsed, false), format!("1 {CLAIM_LINE} {WAIT_ONCE}"));
+        // An offer to nobody whose window has passed since the read.
+        let nobody = [held_row(0.0, vec![request(None, at(T - 1.0))], vec![served(vec![], None)])];
+        assert_eq!(said_to(Some(ME), &nobody, true), format!("1 {CLAIM_LINE}"));
+        // A job's members read the desktop's copy, which names no session, so
+        // the server serves no line for anyone; the hold admits this session.
+        let hold = ("hold", row(vec![("state", s("held")), ("n_takeable_for", row(vec![(ME, J::Num(1.0))])), ("n_takeable_others", J::Num(0.0))]));
+        let member = [held_row(0.0, vec![request(None, None)], vec![served(vec![], None), hold])];
+        assert_eq!(said_to(Some(ME), &member, true), format!("1 {CLAIM_LINE}"));
+        // Still held for another session now: nothing, as on main.
+        let held = [held_row(0.0, vec![request(Some(OTHER), at(T + 60_000.0))], vec![served(vec![(OTHER, FOR_ME)], None), ("recoverable", J::Bool(true))])];
         for live in [true, false] {
-            assert_eq!(said_to(Some(ME), &rows, live), "", "no line, no expired-canvas line, no wait");
+            assert_eq!(said_to(Some(ME), &held, live), "", "no line, no expired-canvas line, no wait");
         }
     }
 
