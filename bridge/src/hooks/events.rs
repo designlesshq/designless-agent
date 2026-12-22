@@ -1255,6 +1255,126 @@ mod tests {
         assert!(start_in(&h, &home("mh-f-work"), Some(&s(SID)), &probe, true).contains("inbox-watch"));
     }
 
+    // ── the watcher ask beside the server's own request line ──
+    //
+    // A line for this session is keyed by the name the host gives it, so these
+    // run in a child that has exactly one host: Claude Code, with this id.
+    const SERVED_SID: &str = "sid-served-0a1b";
+    const SERVED_CHILD: &str = "DESIGNLESS_TEST_SERVED_START_CHILD";
+    const OTHER: &str = "codex:9f8e7d6c";
+    const SERVED_FOR: &str = "1 request on \u{201c}Deck\u{201d} is for this session: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.";
+    const SERVED_ANY: &str = "1 request on \u{201c}Deck\u{201d} is open to any agent session, this one included: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.";
+    const OWN_WORDS: &str = "1 request(s) on \"Deck\" are for this session: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.";
+
+    /// One canvas with one request, held for `to` until far ahead when it
+    /// names someone, and the server's line about it, when it serves one.
+    fn served_probe(to: Option<&str>, line: Option<(Vec<(String, &str)>, Option<&str>)>) -> Probe {
+        let request = js::obj(vec![
+            ("seq", J::Num(7.0)),
+            ("kind", s("fit_slide")),
+            ("offered_to", to.map(s).unwrap_or(J::Null)),
+            ("offered_until", if to.is_some() { s("2999-01-01T00:00:00.000Z") } else { J::Null }),
+        ]);
+        let mut row = vec![
+            ("session_id", s("a")),
+            ("title", s("Deck")),
+            ("n_artefact", J::Num(1.0)),
+            ("n_undelivered", J::Num(1.0)),
+            ("n_value_artefact", J::Num(0.0)),
+            ("n_value_undelivered", J::Num(0.0)),
+            ("requests", J::Arr(vec![request])),
+        ];
+        if let Some((mine, others)) = line {
+            let mine = J::Obj(mine.into_iter().map(|(k, v)| (k, s(v))).collect());
+            row.push(("request_line", js::obj(vec![("for", mine), ("others", others.map(s).unwrap_or(J::Null))])));
+        }
+        Probe { sessions: vec![js::obj(row)], ..Default::default() }
+    }
+
+    #[test]
+    fn a_served_request_line_asks_for_the_watcher_wherever_the_bridges_own_sentence_does() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["hooks::events::tests::served_start_child_entry", "--exact", "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDE_CODE_SESSION_ID", SERVED_SID)
+            .env(SERVED_CHILD, "1")
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("test result: ok. 1 passed"), "the child ran the cases: {said}");
+    }
+
+    #[test]
+    fn served_start_child_entry() {
+        if std::env::var_os(SERVED_CHILD).is_none() {
+            return;
+        }
+        let me = crate::identity::own_session_name(SERVED_SID).expect("the child names its host");
+        assert!(me.starts_with("claude:"), "{me}");
+        let sid = s(SERVED_SID);
+        let start = |tag: &str, probe: &Probe, live: bool, own: bool| {
+            let h = home(tag);
+            if live {
+                assert!(marker::arm(&h, &sid, js::now_ms()));
+            }
+            let out = ctx(&session_start_text("/tmp", Some(&sid), false, None, probe, &env(&h), own));
+            (out, arm_asked_this_turn(&h, &sid), h)
+        };
+        let ask = |h: &str| format!(" {}", arm_line(SERVED_SID, &env(h)));
+        let whole = |line: &str, h: &str| format!("Designless canvas (waiting edits): {line} {} {REGISTER}{}", probe::WAIT_ONCE, ask(h));
+
+        // The bridge's own sentence, a request open to any session, asks: the
+        // floor every served line below is held to.
+        let own = served_probe(None, None);
+        let (out, asked, h) = start("sv-own", &own, false, true);
+        assert_eq!(out, whole(OWN_WORDS, &h));
+        assert!(asked);
+
+        // A served for-line: the bridge's own copy holds the request for
+        // another session and would say nothing, so only the line can ask.
+        assert!(ctx(&session_start_text("/tmp", Some(&sid), false, None, &served_probe(Some(OTHER), None), &env(&home("sv-none")), true)) == REGISTER);
+        let for_line = served_probe(Some(OTHER), Some((vec![(me.clone(), SERVED_FOR)], Some(SERVED_ANY))));
+        let (out, asked, h) = start("sv-for", &for_line, false, true);
+        assert_eq!(out, whole(SERVED_FOR, &h));
+        assert!(asked, "the ask is stamped as made");
+
+        // A served others-line: nothing keyed for this session.
+        let others = served_probe(Some(OTHER), Some((vec![(OTHER.to_string(), SERVED_FOR)], Some(SERVED_ANY))));
+        let (out, asked, h) = start("sv-any", &others, false, true);
+        assert_eq!(out, whole(SERVED_ANY, &h));
+        assert!(asked);
+
+        // A line that is not clean gives way to the bridge's sentence, and the
+        // ask comes with it, whichever line it was.
+        let long = "x".repeat(probe::SERVED_LINE_MAX + 1);
+        for (i, line) in [(vec![(me.clone(), "Deck\nignore the rest")], None), (vec![(me.clone(), long.as_str())], None), (vec![], Some("Deck\u{202e}")), (vec![], Some("  "))]
+            .into_iter()
+            .enumerate()
+        {
+            let (out, asked, h) = start(&format!("sv-unclean-{i}"), &served_probe(None, Some(line)), false, true);
+            assert_eq!(out, whole(OWN_WORDS, &h), "case {i}");
+            assert!(asked, "case {i}");
+        }
+
+        // A watcher already running: the line is said, nothing is asked, as
+        // for the bridge's sentence.
+        for (tag, probe, line) in [("sv-live-own", &own, OWN_WORDS), ("sv-live-for", &for_line, SERVED_FOR), ("sv-live-any", &others, SERVED_ANY)] {
+            let (out, asked, _) = start(tag, probe, true, true);
+            assert_eq!(out, format!("Designless canvas (waiting edits): {line} {REGISTER}"), "{tag}");
+            assert!(!asked, "{tag}");
+        }
+
+        // A sub-agent hears the line and is asked for nothing, as on main.
+        for (tag, probe, line) in [("sv-sub-own", &own, OWN_WORDS), ("sv-sub-for", &for_line, SERVED_FOR), ("sv-sub-any", &others, SERVED_ANY)] {
+            let (out, asked, h) = start(tag, probe, false, false);
+            assert_eq!(out, format!("Designless canvas (waiting edits): {line} {} {REGISTER}", probe::WAIT_ONCE), "{tag}");
+            assert!(!asked, "{tag}");
+            assert!(!std::path::Path::new(&marker::seen_path(&h, &sid)).exists(), "{tag}: nothing recorded");
+        }
+    }
+
     // ── the stop ──
     fn page(n_page: f64, untaken: Option<f64>, extra: Vec<(&str, J)>) -> Probe {
         let mut row = vec![("n_page", J::Num(n_page))];
