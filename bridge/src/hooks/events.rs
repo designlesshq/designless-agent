@@ -270,7 +270,7 @@ fn errored(resp: Option<&J>) -> bool {
 }
 
 /// After a compose: stamp the folder. Prints nothing.
-pub async fn made_here(raw: &str, env: &Env) -> Option<String> {
+pub async fn stamp_after_compose(raw: &str, env: &Env) -> Option<String> {
     let input = js::parse(raw)?;
     let input = Some(&input);
     let tool = js::coalesce(js::get(input, "tool_name"), js::get(input, "toolName"));
@@ -1024,7 +1024,7 @@ mod tests {
     }
     fn made_hook(h: &str, raw: &str) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        assert_eq!(rt.block_on(made_here(raw, &env(h))), None, "the hook prints nothing");
+        assert_eq!(rt.block_on(stamp_after_compose(raw, &env(h))), None, "the hook prints nothing");
     }
     fn start_in(h: &str, cwd: &str, sid: Option<&J>, probe: &Probe, own: bool) -> String {
         let now = js::now_ms();

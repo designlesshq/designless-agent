@@ -48,7 +48,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}\"/bin/designless hook made-here"
+            "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}\"/bin/designless hook compose-epilogue"
           }
         ]
       }

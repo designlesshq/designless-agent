@@ -19,7 +19,7 @@
     ],
     "afterMCPExecution": [
       {
-        "command": "/bin/sh ./bin/designless hook made-here"
+        "command": "/bin/sh ./bin/designless hook compose-epilogue"
       }
     ]
   }
