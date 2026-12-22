@@ -811,6 +811,21 @@ pub fn held_elsewhere(row: &J, me: &Me) -> bool {
     held_for(row, me).is_some_and(|n| n <= 0.0)
 }
 
+/// The line the server serves this session about a row's requests: its own
+/// line when the row has one for it, else the line for every other session.
+/// `None` when the row carries no served line, so the bridge keeps its own
+/// words; `Some(None)` when the server tells this session nothing.
+pub fn served_request_line<'a>(row: &'a J, me: &Me) -> Option<Option<&'a str>> {
+    let line = js::get(Some(row), "request_line");
+    let Some(J::Obj(_)) = line else { return None };
+    let text = |v: Option<&'a J>| match v {
+        Some(J::Str(t)) => Some(t.as_str()),
+        _ => None,
+    };
+    let mine = me.name.as_deref().and_then(|name| text(js::get(js::get(line, "for"), name)));
+    Some(mine.or_else(|| text(js::get(line, "others"))))
+}
+
 /// Options for `summarize_inbox`.
 #[derive(Clone, Debug)]
 pub struct Opts {
@@ -895,6 +910,8 @@ pub fn summarize_inbox(sessions: &[J], cwd: &str, opts: Opts) -> String {
     let (mut here, mut elsewhere, mut artefact, mut annotations, mut attention, mut recoverable) =
         (vec![], vec![], vec![], vec![], vec![], vec![]);
     let (mut requests, mut n_artefact, mut n_requests, mut n_notes) = (vec![], 0.0, 0usize, 0.0);
+    // The server's own words about a row's requests, where it serves them.
+    let mut served: Vec<&str> = vec![];
     for s in sessions {
         let n = |k: &str| js::num_or_zero(js::get(Some(s), k));
         // A document a conversation holds is said only to a session its hold
@@ -919,13 +936,20 @@ pub fn summarize_inbox(sessions: &[J], cwd: &str, opts: Opts) -> String {
         // requests this session may take are said; one held for another
         // session is not mentioned at all.
         let pending = pending_requests(s);
-        let open = pending.map_or(0, |r| r.iter().filter(|q| open_to(q, &opts.me)).count());
+        let mut open = pending.map_or(0, |r| r.iter().filter(|q| open_to(q, &opts.me)).count());
+        // Where the server serves the line, it alone says what this session is
+        // told about the requests, and the bridge relays it.
+        let line = served_request_line(s, &opts.me);
+        if let Some(line) = line {
+            open = usize::from(line.is_some());
+            served.extend(line);
+        }
         let edits = if pending.is_some() { n("n_value_artefact") } else { n("n_artefact") };
         if edits > 0.0 {
             artefact.push(s);
             n_artefact += edits;
         }
-        if open > 0 {
+        if open > 0 && line.is_none() {
             requests.push(s);
             n_requests += open;
         }
@@ -987,6 +1011,7 @@ and let the canvas re-capture. Apply them now; do not ask first.{}{}",
             documents(&artefact)
         ));
     }
+    lines.extend(served.iter().map(|l| l.to_string()));
     if !requests.is_empty() {
         lines.push(format!(
             "{} request(s) on {} are for this session: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.",
@@ -1041,7 +1066,7 @@ tell the user plainly, once, that an edit of theirs is still waiting there. Do n
     // Only when there is something to drain, and only when no watcher will
     // bring the next edit: "after draining" over nothing is a heading over
     // empty space, and a wait beside a live watcher is paid for twice.
-    if !opts.watcher_live && here.len() + elsewhere.len() + artefact.len() + requests.len() + annotations.len() + recoverable.len() > 0 {
+    if !opts.watcher_live && here.len() + elsewhere.len() + artefact.len() + requests.len() + served.len() + annotations.len() + recoverable.len() > 0 {
         lines.push(WAIT_ONCE.into());
     }
     lines.join(" ")
@@ -1783,6 +1808,73 @@ mod tests {
         // A list of requests alone does not make a row a newer one: n_artefact still counts.
         let half = row(vec![("session_id", s("a")), ("title", s("Deck")), ("n_artefact", J::Num(1.0)), ("requests", J::Arr(vec![request(Some(OTHER), at(T + 60_000.0))]))]);
         assert_eq!(said_to(Some(ME), &[half], true), artefact);
+    }
+
+    // ── the request line the server serves ──
+    const FOR_ME: &str = "1 request on \u{201c}Deck\u{201d} is for this session: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.";
+    const FOR_ANY: &str = "1 request on \u{201c}Deck\u{201d} is open to any agent session, this one included: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.";
+    fn served(mine: Vec<(&str, &str)>, others: Option<&str>) -> (&'static str, J) {
+        ("request_line", row(vec![("for", row(mine.into_iter().map(|(k, v)| (k, s(v))).collect())), ("others", others.map(s).unwrap_or(J::Null))]))
+    }
+
+    #[test]
+    fn a_line_served_for_this_session_is_printed_verbatim() {
+        let rows = [held_row(0.0, vec![request(Some(ME), at(T + 60_000.0))], vec![served(vec![(ME, FOR_ME)], Some(FOR_ANY))])];
+        assert_eq!(said_to(Some(ME), &rows, true), FOR_ME, "its own line, not the others line and not the bridge's sentence");
+        assert_eq!(said_to(Some(ME), &rows, false), format!("{FOR_ME} {WAIT_ONCE}"));
+    }
+
+    #[test]
+    fn a_session_with_no_line_of_its_own_is_told_the_others_line() {
+        let rows = [held_row(0.0, vec![request(None, None)], vec![served(vec![(OTHER, FOR_ME)], Some(FOR_ANY))])];
+        assert_eq!(said_to(Some(ME), &rows, true), FOR_ANY);
+        assert_eq!(said_to(None, &rows, true), FOR_ANY, "a session with no name reads the others line");
+        let only = [held_row(0.0, vec![request(None, None)], vec![served(vec![], Some(FOR_ANY))])];
+        assert_eq!(said_to(Some(ME), &only, false), format!("{FOR_ANY} {WAIT_ONCE}"));
+    }
+
+    #[test]
+    fn a_served_line_of_nothing_says_nothing() {
+        // The server tells this session nothing, though the bridge's own reading
+        // of the window would have offered it: the server's word stands.
+        let rows = [held_row(0.0, vec![request(None, None)], vec![served(vec![(OTHER, FOR_ME)], None), ("recoverable", J::Bool(true))])];
+        for live in [true, false] {
+            assert_eq!(said_to(Some(ME), &rows, live), "", "no line, no expired-canvas line, no wait");
+        }
+    }
+
+    #[test]
+    fn a_served_line_stands_beside_the_bridges_sentence_for_a_row_without_one() {
+        let other = row(vec![
+            ("session_id", s("b")),
+            ("title", s("Plan")),
+            ("n_value_artefact", J::Num(0.0)),
+            ("n_value_undelivered", J::Num(0.0)),
+            ("requests", J::Arr(vec![request(None, None)])),
+        ]);
+        let rows = [held_row(0.0, vec![request(None, None)], vec![served(vec![], Some(FOR_ANY))]), other];
+        assert_eq!(
+            said_to(Some(ME), &rows, true),
+            format!("{FOR_ANY} 1 request(s) on \"Plan\" are for this session: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.")
+        );
+    }
+
+    #[test]
+    fn a_row_with_no_served_line_reads_byte_for_byte_as_on_main() {
+        // What main printed for these rows, pinned as bytes.
+        let soon = at(T + 60_000.0);
+        let rows = [held_row(0.0, vec![request(Some(ME), soon.clone()), request(Some(OTHER), soon.clone()), request(None, None)], vec![])];
+        assert_eq!(said_to(Some(ME), &rows, false), format!("2 {CLAIM_LINE} {WAIT_ONCE}"));
+        // A field that is not the served shape is no served line.
+        for odd in [J::Null, s("1 request"), J::Num(1.0), J::Arr(vec![])] {
+            let rows = [held_row(0.0, vec![request(None, None)], vec![("request_line", odd.clone())])];
+            assert_eq!(said_to(Some(ME), &rows, true), format!("1 {CLAIM_LINE}"), "{odd:?}");
+        }
+        // The held-request case: held for another session says nothing; with
+        // an open one beside it, the bridge's own sentence, as on main.
+        let held = request(Some(OTHER), Some(s("2999-01-01T00:00:00.000Z")));
+        assert_eq!(said_to(Some(ME), &[held_row(0.0, vec![held.clone()], vec![])], true), "");
+        assert_eq!(said_to(Some(ME), &[held_row(0.0, vec![request(None, None), held], vec![])], true), format!("1 {CLAIM_LINE}"));
     }
 
     #[test]
