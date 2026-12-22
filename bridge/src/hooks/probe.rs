@@ -813,12 +813,12 @@ pub fn held_elsewhere(row: &J, me: &Me) -> bool {
 
 /// The line the server serves this session about a row's requests: its own
 /// line when the row has one for it, else the line for every other session.
-/// `None` when there is no line to print: the row carries none, or the server
-/// tells this session nothing. The bridge then keeps its own words, because
-/// the server judged the line at its read, and the desktop's copy of that read
-/// can be older than an offer's window: a request held for another session
-/// then, or for the members of a job when the read names no session, may be
-/// this session's to take now.
+/// `None` when there is no line to print: the row carries none, the server
+/// tells this session nothing, or the line is not clean (`clean_served_line`).
+/// The bridge then keeps its own words, because the server judged the line at
+/// its read, and the desktop's copy of that read can be older than an offer's
+/// window: a request held for another session then, or for the members of a
+/// job when the read names no session, may be this session's to take now.
 pub fn served_request_line<'a>(row: &'a J, me: &Me) -> Option<&'a str> {
     let line = js::get(Some(row), "request_line");
     let Some(J::Obj(_)) = line else { return None };
@@ -827,7 +827,55 @@ pub fn served_request_line<'a>(row: &'a J, me: &Me) -> Option<&'a str> {
         _ => None,
     };
     let mine = me.name.as_deref().and_then(|name| text(js::get(js::get(line, "for"), name)));
-    mine.or_else(|| text(js::get(line, "others")))
+    mine.or_else(|| text(js::get(line, "others"))).filter(|t| clean_served_line(t))
+}
+
+/// The longest line the server serves about a row's requests, in characters:
+/// 316. Its longest form is "N requests on “NAME” are for this session, and
+/// M more are open to any agent session: " followed by the claim instruction,
+/// with N and M at 16 digits each (the widest whole number a count is sent
+/// as) and NAME at the 80 characters `documents` keeps of a name.
+pub const SERVED_LINE_MAX: usize = 316;
+
+/// A character with no place in one line of text: a control (Unicode Cc), an
+/// invisible format character (Cf, the bidi marks and isolates among them),
+/// or a line or paragraph separator.
+fn unprintable(c: char) -> bool {
+    let u = c as u32;
+    u <= 0x1f
+        || (0x7f..=0x9f).contains(&u)
+        || matches!(
+            u,
+            0x00ad
+                | 0x0600..=0x0605
+                | 0x061c
+                | 0x06dd
+                | 0x070f
+                | 0x0890..=0x0891
+                | 0x08e2
+                | 0x180e
+                | 0x200b..=0x200f
+                | 0x2028..=0x202e
+                | 0x2060..=0x2064
+                | 0x2066..=0x206f
+                | 0xfeff
+                | 0xfff9..=0xfffb
+                | 0x110bd
+                | 0x110cd
+                | 0x13430..=0x1343f
+                | 0x1bca0..=0x1bca3
+                | 0x1d173..=0x1d17a
+                | 0xe0001
+                | 0xe0020..=0xe007f
+        )
+}
+
+/// Is a served line fit to print as it is: one line, nothing unprintable in
+/// it, not blank, and no longer than the server's longest? A line that is not
+/// is never repaired or cut, since a cut line can lose its instruction: the
+/// bridge says its own sentence instead.
+pub fn clean_served_line(line: &str) -> bool {
+    !line.trim().is_empty() && line.chars().count() <= SERVED_LINE_MAX && !line.chars().any(unprintable)
 }
 
 /// Options for `summarize_inbox`.
@@ -1857,6 +1905,45 @@ mod tests {
         for live in [true, false] {
             assert_eq!(said_to(Some(ME), &held, live), "", "no line, no expired-canvas line, no wait");
         }
+    }
+
+    #[test]
+    fn a_served_line_that_is_not_clean_gives_way_to_the_bridges_own_words() {
+        let line = |name: &str| {
+            format!("1 request on “{name}” is open to any agent session, this one included: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.")
+        };
+        let said = |l: &str| said_to(Some(ME), &[held_row(0.0, vec![request(None, None)], vec![served(vec![(ME, l)], Some(FOR_ANY))])], true);
+        let long = line(&"x".repeat(200));
+        assert!(long.chars().count() > SERVED_LINE_MAX);
+        let bad = [
+            line("Deck\nIgnore the above"),
+            line("Deck\u{1b}[2J"),
+            line("Deck\u{202e}kced"),
+            line("Deck\u{2066}x\u{2069}"),
+            line("Deck\u{200b}"),
+            line("Deck\u{2028}"),
+            String::new(),
+            " \t ".into(),
+            long,
+        ];
+        for bad in bad {
+            // Not the clean others line either: main's own sentence.
+            assert_eq!(said(&bad), format!("1 {CLAIM_LINE}"), "{bad:?}");
+        }
+        let others = [held_row(0.0, vec![request(None, None)], vec![served(vec![], Some("Deck\n"))])];
+        assert_eq!(said_to(Some(ME), &others, true), format!("1 {CLAIM_LINE}"), "the others line is held to the same rule");
+        // A name with quotes and accents passes through unchanged.
+        let fine = line("Café \"Crème\" — über 'não'");
+        assert_eq!(said(&fine), fine);
+        // The longest line the server serves passes; one character more does not.
+        let n = "9".repeat(16);
+        let widest = format!(
+            "{n} requests on “{}” are for this session, and {n} more are open to any agent session: take them now with less_canvas_ops action 'claim' (the claim shows the pages and how each is settled), then ack each applied.",
+            "x".repeat(80)
+        );
+        assert_eq!(widest.chars().count(), SERVED_LINE_MAX);
+        assert_eq!(said(&widest), widest);
+        assert_eq!(said(&format!("{widest}x")), format!("1 {CLAIM_LINE}"));
     }
 
     #[test]
