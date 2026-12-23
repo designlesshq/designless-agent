@@ -1138,18 +1138,52 @@ mod a_bridge_in_its_own_process {
 
     // ── a host that names its workspace by its roots ──
 
-    /// What one conversation with the bridge saw: what reached the server for
-    /// each frame the host sent, and every frame the bridge wrote back.
+    /// One step of a conversation with the bridge.
+    enum Step {
+        /// A frame from the host that the server must see next, exactly as sent.
+        Up(serde_json::Value),
+        /// The bridge asks for the host's roots now.
+        Ask,
+        /// No ask comes.
+        NoAsk,
+        /// The host answers the n-th ask with this body. It must reach neither
+        /// the server nor, as any reply, the host.
+        Answer(usize, serde_json::Value),
+        /// Any other frame from the host that must go no further.
+        Quiet(serde_json::Value),
+    }
+
+    /// What reached the server for each frame that went up, and every frame
+    /// the bridge wrote back.
     struct Talk {
         seen: Vec<Seen>,
         written: Vec<serde_json::Value>,
     }
 
+    impl Talk {
+        /// The workspace header on the request that carried this frame id.
+        fn workspace_on(&self, id: u64) -> Option<String> {
+            let s = self.seen.iter().find(|s| serde_json::from_str::<serde_json::Value>(&s.body).is_ok_and(|b| b["id"] == id)).expect("that call went up");
+            s.header("x-designless-workspace")
+        }
+    }
+
+    fn notification(method: &str) -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "method": method })
+    }
+
+    fn tool_call(id: u64) -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "less_whoami", "arguments": {} } })
+    }
+
+    fn roots_of(folders: &[&std::path::Path]) -> serde_json::Value {
+        serde_json::json!({ "result": { "roots": folders.iter().map(|p| serde_json::json!({ "uri": uri(p) })).collect::<Vec<_>>() } })
+    }
+
     /// Starts the bridge in `cwd` with `home` as its home, as `host` names
-    /// itself and offering roots, and walks the handshake. When the bridge asks
-    /// for the host's roots it is answered with `roots` (None: never answered).
-    /// Then one tool call.
-    fn talk(home: &std::path::Path, cwd: &std::path::Path, host: &str, roots: Option<serde_json::Value>) -> Talk {
+    /// itself and offering roots, sends its `initialize`, walks `steps`, and
+    /// ends with tool call 99.
+    fn talk(home: &std::path::Path, cwd: &std::path::Path, host: &str, steps: Vec<Step>) -> Talk {
         let ipc = private_dir("ipc");
         let sock = desktop(&ipc);
         let (url, seen) = upstream();
@@ -1188,27 +1222,50 @@ mod a_bridge_in_its_own_process {
             stdin.flush().unwrap();
         };
         let mut out = Talk { seen: Vec::new(), written: Vec::new() };
-        let init = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": { "roots": { "listChanged": false } }, "clientInfo": { "name": host, "version": "3.1" } } });
-        send(&init);
-        out.seen.push(seen.recv_timeout(Duration::from_secs(20)).expect("initialize reached the server"));
-        out.written.push(written.recv_timeout(Duration::from_secs(20)).expect("initialize answered"));
-        send(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-        out.seen.push(seen.recv_timeout(Duration::from_secs(20)).expect("initialized reached the server"));
-        if let Ok(ask) = written.recv_timeout(Duration::from_millis(1500)) {
-            if let Some(roots) = &roots {
-                assert_eq!(ask["method"], "roots/list", "{ask}");
-                send(&serde_json::json!({ "jsonrpc": "2.0", "id": ask["id"], "result": { "roots": roots } }));
+        let mut asks: Vec<serde_json::Value> = Vec::new();
+        let init = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": { "roots": { "listChanged": true } }, "clientInfo": { "name": host, "version": "3.1" } } });
+        let mut steps = steps;
+        steps.insert(0, Step::Up(init));
+        steps.push(Step::Up(tool_call(99)));
+        for step in steps {
+            match step {
+                Step::Up(f) => {
+                    send(&f);
+                    let s = seen.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{f} never reached the server"));
+                    assert_eq!(serde_json::from_str::<serde_json::Value>(&s.body).ok(), Some(f.clone()), "the server must see this frame next, and nothing else");
+                    out.seen.push(s);
+                    if f.get("id").is_some() {
+                        let reply = written.recv_timeout(Duration::from_secs(20)).expect("a request is answered");
+                        assert_eq!(reply["id"], f["id"], "{reply}");
+                        assert!(reply.get("result").is_some(), "{reply}");
+                        out.written.push(reply);
+                    }
+                }
+                Step::Ask => {
+                    let ask = written.recv_timeout(Duration::from_secs(5)).expect("the bridge asks for the roots");
+                    assert_eq!(ask["method"], "roots/list", "{ask}");
+                    out.written.push(ask.clone());
+                    asks.push(ask);
+                }
+                Step::NoAsk => {
+                    if let Ok(w) = written.recv_timeout(Duration::from_millis(1500)) {
+                        panic!("nothing was owed, the bridge wrote {w}");
+                    }
+                }
+                Step::Answer(n, body) => {
+                    let mut f = serde_json::json!({ "jsonrpc": "2.0", "id": asks[n]["id"] });
+                    for (k, v) in body.as_object().unwrap() {
+                        f[k] = v.clone();
+                    }
+                    send(&f);
+                }
+                Step::Quiet(f) => send(&f),
             }
-            out.written.push(ask);
         }
-        send(&serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "less_whoami", "arguments": {} } }));
-        let call = seen.recv_timeout(Duration::from_secs(20)).expect("the tool call reached the server");
-        assert!(call.body.contains("\"tools/call\""), "the host's answer never went up: {}", call.body);
-        out.seen.push(call);
-        out.written.push(written.recv_timeout(Duration::from_secs(20)).expect("the tool call answered"));
         drop(stdin);
         assert!(child.wait().unwrap().success());
-        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "the server saw a request no frame asked for");
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "the server saw a frame that was not to go up");
+        assert!(written.recv_timeout(Duration::from_millis(300)).is_err(), "the bridge wrote a frame nothing was owed");
         let _ = std::fs::remove_dir_all(&ipc);
         out
     }
@@ -1217,38 +1274,121 @@ mod a_bridge_in_its_own_process {
         format!("file://{}", p.to_str().unwrap().replace(' ', "%20"))
     }
 
+    fn project(home: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let p = home.join("Clients").join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
     #[test]
     fn cursor_naming_its_root_sends_the_fingerprint_a_claude_code_session_there_sends() {
         let home = std::fs::canonicalize(private_dir("roots-home")).unwrap();
-        let project = home.join("Clients").join("Acme Studio");
-        std::fs::create_dir_all(&project).unwrap();
+        let project = project(&home, "Acme Studio");
         // Claude Code started in the project: named by its own folder, never asked, as on main.
-        let claude = talk(&home, &project, "claude-code", Some(serde_json::json!([])));
+        let claude = talk(&home, &project, "claude-code", vec![Step::Up(notification("notifications/initialized")), Step::NoAsk]);
         let expected = crate::workspace::header_value_in(&home, &project, None).expect("the project names a workspace");
         for s in &claude.seen {
             assert_eq!(s.header("x-designless-workspace"), Some(expected.clone()), "{}", s.head);
         }
-        assert_eq!(claude.written.len(), 2, "only the replies owed: {:?}", claude.written);
         assert!(claude.written.iter().all(|w| w.get("method").is_none()), "{:?}", claude.written);
         // Cursor started where nothing is named, naming the project as its root.
-        let cursor = talk(&home, std::path::Path::new("/"), "Cursor", Some(serde_json::json!([{ "uri": uri(&project), "name": "Acme Studio" }])));
-        assert_eq!(cursor.seen[0].header("x-designless-workspace"), None, "nothing named before the host says");
-        assert_eq!(cursor.written[1]["method"], "roots/list", "{:?}", cursor.written);
-        assert_eq!(cursor.seen[2].header("x-designless-workspace"), Some(expected), "{}", cursor.seen[2].head);
-        assert!(!cursor.seen[2].head.to_ascii_lowercase().contains("acme"), "the folder never travels: {}", cursor.seen[2].head);
-        assert_eq!(cursor.written[2], serde_json::json!({ "jsonrpc": "2.0", "id": 2, "result": stub_result(&serde_json::json!({ "method": "tools/call", "id": 2 })) }));
+        let cursor = talk(&home, std::path::Path::new("/"), "Cursor", vec![
+            Step::Up(notification("notifications/initialized")),
+            Step::Ask,
+            Step::Answer(0, roots_of(&[&project])),
+        ]);
+        assert_eq!(cursor.workspace_on(1), None, "nothing named before the host says");
+        assert_eq!(cursor.workspace_on(99), Some(expected));
+        assert!(!cursor.seen.iter().any(|s| s.head.to_ascii_lowercase().contains("acme") || s.body.to_ascii_lowercase().contains("acme")), "the folder never travels");
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn cursor_naming_no_root_or_only_its_home_sends_no_workspace() {
+    fn a_call_between_the_ask_and_its_answer_names_no_workspace() {
+        let home = std::fs::canonicalize(private_dir("roots-between")).unwrap();
+        let (a, b) = (project(&home, "A"), project(&home, "B"));
+        let t = talk(&home, std::path::Path::new("/"), "Cursor", vec![
+            Step::Up(notification("notifications/initialized")),
+            Step::Ask,
+            Step::Up(tool_call(5)),
+            Step::Answer(0, roots_of(&[&a])),
+            Step::Up(tool_call(6)),
+            Step::Up(notification("notifications/roots/list_changed")),
+            Step::Ask,
+            Step::Up(tool_call(7)),
+            Step::Answer(1, roots_of(&[&b])),
+        ]);
+        assert_eq!(t.workspace_on(5), None, "asked, not yet answered");
+        assert_eq!(t.workspace_on(6), crate::workspace::header_value_in(&home, &a, None));
+        assert_eq!(t.workspace_on(7), None, "the roots changed: unknown until answered");
+        assert_eq!(t.workspace_on(99), crate::workspace::header_value_in(&home, &b, None));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn no_answer_to_the_bridges_own_asks_ever_leaves_the_bridge() {
+        let home = std::fs::canonicalize(private_dir("roots-late")).unwrap();
+        let (a, b) = (project(&home, "Acme"), project(&home, "Other"));
+        let t = talk(&home, std::path::Path::new("/"), "Cursor", vec![
+            Step::Up(notification("notifications/initialized")),
+            Step::Ask,
+            Step::Up(notification("notifications/roots/list_changed")),
+            Step::Ask,
+            // The newest ask answers first; the older one answers last, late.
+            Step::Answer(1, roots_of(&[&a])),
+            Step::Answer(0, roots_of(&[&b])),
+            // Repeated, an error, malformed.
+            Step::Answer(1, roots_of(&[&b])),
+            Step::Answer(0, serde_json::json!({ "error": { "code": -32603, "message": "late" } })),
+            Step::Answer(1, serde_json::json!({ "result": "not an object" })),
+            Step::Quiet(serde_json::json!({ "id": "designless-bridge-roots-1" })),
+            Step::Quiet(serde_json::json!({ "jsonrpc": "2.0", "id": "designless-bridge-roots-42", "result": { "roots": [{ "uri": uri(&b) }] } })),
+        ]);
+        assert_eq!(t.workspace_on(99), crate::workspace::header_value_in(&home, &a, None), "only the newest ask's first answer named the folder");
+        for s in &t.seen {
+            let low = format!("{}{}", s.head, s.body).to_ascii_lowercase();
+            assert!(!low.contains("acme") && !low.contains("other") && !low.contains("roots-late"), "a folder path left the bridge: {low}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cursor_naming_no_root_only_its_home_or_two_workspaces_sends_none() {
         let home = std::fs::canonicalize(private_dir("roots-none")).unwrap();
-        for roots in [None, Some(serde_json::json!([])), Some(serde_json::json!([{ "uri": uri(&home) }]))] {
-            let t = talk(&home, std::path::Path::new("/"), "Cursor", roots.clone());
+        let (a, b) = (project(&home, "A"), project(&home, "B"));
+        let answers = [
+            None,
+            Some(serde_json::json!({ "result": { "roots": [] } })),
+            Some(roots_of(&[&home])),
+            Some(roots_of(&[&a, &b])),
+            Some(serde_json::json!({ "error": { "code": -32601, "message": "Method not found" } })),
+        ];
+        for answer in answers {
+            let mut steps = vec![Step::Up(notification("notifications/initialized")), Step::Ask];
+            if let Some(body) = answer.clone() {
+                steps.push(Step::Answer(0, body));
+            }
+            let t = talk(&home, std::path::Path::new("/"), "Cursor", steps);
             for s in &t.seen {
-                assert_eq!(s.header("x-designless-workspace"), None, "{roots:?}: {}", s.head);
+                assert_eq!(s.header("x-designless-workspace"), None, "{answer:?}: {}", s.head);
                 assert!(s.header("x-designless-harness").is_some_and(|h| h.starts_with("cursor")), "the other facts still travel");
             }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_or_an_unknown_host_offering_roots_is_never_asked_and_sends_what_main_sends() {
+        let home = std::fs::canonicalize(private_dir("roots-others")).unwrap();
+        let project = project(&home, "Acme");
+        let expected = crate::workspace::header_value_in(&home, &project, None).unwrap();
+        for host in ["codex-mcp-client", "some-agent"] {
+            let steps = || vec![Step::Up(notification("notifications/initialized")), Step::NoAsk, Step::Up(notification("notifications/roots/list_changed")), Step::NoAsk];
+            let nowhere = talk(&home, std::path::Path::new("/"), host, steps());
+            assert!(nowhere.seen.iter().all(|s| s.header("x-designless-workspace").is_none()), "{host}");
+            let here = talk(&home, &project, host, steps());
+            assert!(here.seen.iter().all(|s| s.header("x-designless-workspace") == Some(expected.clone())), "{host}");
+            assert!(nowhere.written.iter().chain(&here.written).all(|w| w.get("method").is_none()), "{host}: only the replies owed");
         }
         let _ = std::fs::remove_dir_all(&home);
     }
