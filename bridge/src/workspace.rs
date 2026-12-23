@@ -15,7 +15,8 @@
 //! No header when there is no folder to name: the bridge cannot read its
 //! folder or the key, or the folder is the filesystem root or holds the
 //! bridge itself (a host that starts the bridge in the plugin's own folder,
-//! or in the home folder, says nothing about where the person works). The
+//! or in the home folder, says nothing about where the person works), unless
+//! that host itself names the folder it works in (`HostRoots` below). The
 //! server reads a missing header as "unknown" and answers as before.
 
 use sha2::{Digest, Sha256};
@@ -238,6 +239,154 @@ pub fn header_value() -> Option<String> {
     header_value_in(&home, &folder, exe.as_deref())
 }
 
+// ── a host that starts the bridge outside the workspace ─────────────────────
+//
+// Some hosts start a plugin's server in the plugin's own folder (Cursor does),
+// so the bridge's folder names nothing. MCP gives such a host its own way to
+// say where it works: once the host has offered `roots` in its handshake, the
+// server may ask it for them (`roots/list`). The bridge asks only when its own
+// folder names no workspace and the host is not Claude Code, so a Claude Code
+// session is answered exactly as before.
+//
+// In order, the folder a call names is: the bridge's own folder (as above);
+// else the first root, in the host's own order, that names a workspace; else,
+// for Cursor only, the project folder in `CURSOR_PROJECT_DIR`, if the host set
+// it; else none, and no header. A root or folder names a workspace by the same
+// rules as the bridge's own folder, and never when it is the home folder or a
+// folder above it. The fingerprint is the same one a session started in that
+// folder sends, and the path is never sent.
+
+/// The id the bridge's own `roots/list` asks go by, with a count after it.
+const ROOTS_ASK: &str = "designless-bridge-roots-";
+
+/// What the host has said about its roots.
+#[derive(Debug, Default)]
+pub struct HostRoots {
+    /// The handshake offered roots.
+    offered: bool,
+    /// The id of the ask the host has not answered yet.
+    asked: Option<String>,
+    asks: u64,
+    /// The folder the last answer named, canonical.
+    folder: Option<PathBuf>,
+}
+
+/// The local path a root names: a `file://` URI on this machine, or a bare
+/// absolute path (one host has been seen answering so). Anything else is none.
+fn root_path(uri: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    if uri.starts_with('/') {
+        return (!uri.contains('\0')).then(|| PathBuf::from(uri));
+    }
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !rest.starts_with('/') || rest.contains(['?', '#']) {
+        return None;
+    }
+    let raw = rest.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let hex = raw.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    (!out.contains(&0)).then(|| PathBuf::from(std::ffi::OsString::from_vec(out)))
+}
+
+/// The canonical folder `path` names as a workspace, or none: the rules for
+/// the bridge's own folder, and never the home folder or one above it.
+fn named_folder(path: &Path, home: &Path, exe: Option<&Path>) -> Option<PathBuf> {
+    let home = std::fs::canonicalize(home).ok()?;
+    workspace_folder(path, exe).filter(|f| !home.starts_with(f))
+}
+
+/// The first root, in the host's order, that names a workspace.
+pub fn pick_root(roots: &serde_json::Value, home: &Path, exe: Option<&Path>) -> Option<PathBuf> {
+    roots
+        .as_array()?
+        .iter()
+        .filter_map(|r| r.get("uri")?.as_str())
+        .filter_map(root_path)
+        .find_map(|p| named_folder(&p, home, exe))
+}
+
+impl HostRoots {
+    /// A frame from the host, before anything else reads it. True when it is
+    /// the host's answer to the bridge's own ask, which goes no further.
+    pub fn took_answer(&mut self, frame: &serde_json::Value) -> bool {
+        let exe = std::env::current_exe().ok();
+        match place() {
+            Some((home, _)) => self.took_answer_in(frame, &home, exe.as_deref()),
+            None => self.took_answer_in(frame, Path::new(""), None),
+        }
+    }
+
+    pub fn took_answer_in(&mut self, frame: &serde_json::Value, home: &Path, exe: Option<&Path>) -> bool {
+        if frame.get("method").is_some() {
+            if frame.get("method").and_then(|m| m.as_str()) == Some("initialize") {
+                self.offered = frame.pointer("/params/capabilities/roots").is_some_and(|r| r.is_object());
+            }
+            return false;
+        }
+        let Some(asked) = self.asked.as_deref() else { return false };
+        if frame.get("id").and_then(|i| i.as_str()) != Some(asked) {
+            return false;
+        }
+        self.asked = None;
+        self.folder = frame.pointer("/result/roots").and_then(|r| pick_root(r, home, exe));
+        true
+    }
+
+    /// After a frame from the host went up: the ask to write back to the host,
+    /// when one is due. Asked once the host says the session is initialized,
+    /// and again when it says its roots changed; never by Claude Code, and
+    /// never while the bridge's own folder names the workspace.
+    pub fn ask(&mut self, frame: &serde_json::Value, harness: &str, own_folder_names: bool) -> Option<serde_json::Value> {
+        let method = frame.get("method").and_then(|m| m.as_str())?;
+        if !self.offered || own_folder_names || harness == "claude-code" || frame.get("id").is_some_and(|i| !i.is_null()) {
+            return None;
+        }
+        if !matches!(method, "notifications/initialized" | "notifications/roots/list_changed") {
+            return None;
+        }
+        self.asks += 1;
+        let id = format!("{ROOTS_ASK}{}", self.asks);
+        self.asked = Some(id.clone());
+        Some(serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "roots/list" }))
+    }
+
+    /// The folder this host's roots name, or for Cursor the project folder it
+    /// set in the environment, as a workspace on a Mac whose home is `home`.
+    pub fn folder_in(&self, home: &Path, exe: Option<&Path>, harness: &str, project_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+        if let Some(f) = &self.folder {
+            return Some(f.clone());
+        }
+        let dir = project_dir.filter(|_| harness == "cursor").filter(|d| !d.is_empty())?;
+        let dir = Path::new(dir);
+        dir.is_absolute().then(|| named_folder(dir, home, exe)).flatten()
+    }
+
+    /// The value for a call when the bridge's own folder names nothing.
+    pub fn header_value_in(&self, home: &Path, exe: Option<&Path>, harness: &str, project_dir: Option<&std::ffi::OsStr>) -> Option<String> {
+        let folder = self.folder_in(home, exe, harness, project_dir)?;
+        let key = machine_key(home)?;
+        Some(value_for(&key, &folder))
+    }
+
+    /// The same, in this bridge's own place. Never fails.
+    pub fn header_value(&self, harness: &str) -> Option<String> {
+        let (home, _) = place()?;
+        let exe = std::env::current_exe().ok();
+        self.header_value_in(&home, exe.as_deref(), harness, std::env::var_os("CURSOR_PROJECT_DIR").as_deref())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +512,151 @@ mod tests {
             .collect();
         let first = keys[0].clone().expect("a key");
         assert!(keys.iter().all(|k| k.as_ref() == Some(&first)));
+    }
+
+    // ── a host that names its roots ──
+
+    fn cursor_init() -> serde_json::Value {
+        serde_json::json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":false}},"clientInfo":{"name":"Cursor","version":"3.1"}}})
+    }
+    fn initialized() -> serde_json::Value {
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    }
+    fn file_uri(p: &Path) -> String {
+        let mut s = String::from("file://");
+        for b in p.as_os_str().as_encoded_bytes() {
+            match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' => s.push(*b as char),
+                _ => s.push_str(&format!("%{b:02X}")),
+            }
+        }
+        s
+    }
+    /// The host's roots, answered to the ask `ask` made.
+    fn answered(roots: &mut HostRoots, ask: &serde_json::Value, list: serde_json::Value, home: &Path, exe: Option<&Path>) {
+        let answer = serde_json::json!({"jsonrpc":"2.0","id":ask["id"],"result":{"roots":list}});
+        assert!(roots.took_answer_in(&answer, home, exe), "the answer to the bridge's own ask is taken");
+    }
+
+    #[test]
+    fn a_root_the_host_names_is_the_same_workspace_as_a_session_started_there() {
+        let home = scratch("roots-home");
+        let work = scratch("roots-Acme Studio");
+        let mut roots = HostRoots::default();
+        assert!(!roots.took_answer_in(&cursor_init(), &home, None));
+        let ask = roots.ask(&initialized(), "cursor", false).expect("asked once initialized");
+        assert_eq!(ask["method"], "roots/list");
+        assert!(ask["id"].as_str().is_some_and(|i| i.starts_with(ROOTS_ASK)), "{ask}");
+        answered(&mut roots, &ask, serde_json::json!([{"uri": file_uri(&work), "name": "Acme"}]), &home, None);
+        let from_roots = roots.header_value_in(&home, None, "cursor", None).expect("the root names the workspace");
+        assert_eq!(Some(from_roots.clone()), header_value_in(&home, &work, None), "the same fingerprint as a session started there");
+        assert!(!from_roots.contains("Acme"));
+        // A bare absolute path, as one host answers, names the same folder.
+        let mut bare = HostRoots::default();
+        bare.took_answer_in(&cursor_init(), &home, None);
+        let ask = bare.ask(&initialized(), "cursor", false).unwrap();
+        answered(&mut bare, &ask, serde_json::json!([{"uri": work.to_str().unwrap()}]), &home, None);
+        assert_eq!(bare.header_value_in(&home, None, "cursor", None), Some(from_roots));
+    }
+
+    #[test]
+    fn no_roots_no_offer_or_no_answer_sends_no_header() {
+        let home = scratch("roots-none-home");
+        // No roots offered: never asked.
+        let mut quiet = HostRoots::default();
+        let mut init = cursor_init();
+        init["params"]["capabilities"] = serde_json::json!({});
+        quiet.took_answer_in(&init, &home, None);
+        assert_eq!(quiet.ask(&initialized(), "cursor", false), None);
+        assert_eq!(quiet.header_value_in(&home, None, "cursor", None), None);
+        // Offered, asked, not yet answered; then an error; then an empty list.
+        let mut roots = HostRoots::default();
+        roots.took_answer_in(&cursor_init(), &home, None);
+        let ask = roots.ask(&initialized(), "cursor", false).unwrap();
+        assert_eq!(roots.header_value_in(&home, None, "cursor", None), None, "unanswered");
+        let other = serde_json::json!({"jsonrpc":"2.0","id":"someone-else","result":{"roots":[]}});
+        assert!(!roots.took_answer_in(&other, &home, None), "an answer to another ask is not the bridge's");
+        assert!(roots.took_answer_in(&serde_json::json!({"jsonrpc":"2.0","id":ask["id"],"error":{"code":-32601,"message":"no"}}), &home, None));
+        assert_eq!(roots.header_value_in(&home, None, "cursor", None), None, "an error");
+        assert!(!roots.took_answer_in(&serde_json::json!({"jsonrpc":"2.0","id":ask["id"],"result":{}}), &home, None), "asked once, taken once");
+        let ask = roots.ask(&serde_json::json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}), "cursor", false).expect("asked again when the roots change");
+        answered(&mut roots, &ask, serde_json::json!([]), &home, None);
+        assert_eq!(roots.header_value_in(&home, None, "cursor", None), None, "no roots");
+        // Never on a request, or any other notification.
+        assert_eq!(roots.ask(&serde_json::json!({"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}), "cursor", false), None);
+        assert_eq!(roots.ask(&serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled"}), "cursor", false), None);
+    }
+
+    #[test]
+    fn the_home_folder_the_plugin_folder_or_anything_not_a_local_folder_names_nothing() {
+        let base = scratch("roots-rules");
+        let home = base.join("home");
+        let plugin = home.join(".cursor").join("plugins").join("designless");
+        let exe = plugin.join("bin").join("bridge");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let elsewhere = scratch("roots-rules-work");
+        for (uri, why) in [
+            (file_uri(&home), "the home folder"),
+            (file_uri(&base), "a folder above the home folder"),
+            ("file:///".to_string(), "the root"),
+            (file_uri(&plugin), "the plugin's own folder"),
+            (file_uri(&plugin.join("bin")), "a folder holding the bridge"),
+            (file_uri(&elsewhere.join("absent")), "a folder that does not exist"),
+            (format!("file://elsewhere.example{}", elsewhere.display()), "another machine"),
+            ("https://example.com/project".to_string(), "not a file"),
+            ("relative/folder".to_string(), "not absolute"),
+            ("d:\\ProjectB".to_string(), "not a path on this Mac"),
+            (format!("{}%00", file_uri(&elsewhere)), "a NUL"),
+            (format!("{}?x", file_uri(&elsewhere)), "a query"),
+            (format!("{}%G0", file_uri(&elsewhere)), "a broken escape"),
+        ] {
+            assert_eq!(pick_root(&serde_json::json!([{ "uri": uri }]), &home, Some(&exe)), None, "{why}: {uri}");
+        }
+        assert_eq!(pick_root(&serde_json::json!([{ "uri": file_uri(&elsewhere) }]), &home, Some(&exe)), Some(elsewhere.clone()));
+        assert_eq!(pick_root(&serde_json::json!({"uri": "x"}), &home, Some(&exe)), None, "not a list");
+        // The project folder Cursor may set: the same rules, and for Cursor only.
+        let roots = HostRoots::default();
+        assert_eq!(roots.folder_in(&home, Some(&exe), "cursor", Some(home.as_os_str())), None, "the home folder");
+        assert_eq!(roots.folder_in(&home, Some(&exe), "cursor", Some(plugin.as_os_str())), None, "the plugin's folder");
+        assert_eq!(roots.folder_in(&home, Some(&exe), "cursor", Some(std::ffi::OsStr::new("rel"))), None, "not absolute");
+        assert_eq!(roots.folder_in(&home, Some(&exe), "cursor", Some(std::ffi::OsStr::new(""))), None);
+        assert_eq!(roots.folder_in(&home, Some(&exe), "cursor", Some(elsewhere.as_os_str())), Some(elsewhere.clone()));
+        assert_eq!(roots.folder_in(&home, Some(&exe), "codex", Some(elsewhere.as_os_str())), None, "Cursor's variable, read for Cursor only");
+        assert_eq!(roots.folder_in(&home, Some(&exe), "claude-code", Some(elsewhere.as_os_str())), None);
+    }
+
+    #[test]
+    fn of_several_roots_the_first_in_the_hosts_order_that_names_a_workspace_wins() {
+        let base = scratch("roots-many");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let (a, b) = (scratch("roots-many-a"), scratch("roots-many-b"));
+        let list = |xs: &[&Path]| serde_json::Value::Array(xs.iter().map(|p| serde_json::json!({ "uri": file_uri(p) })).collect());
+        assert_eq!(pick_root(&list(&[&a, &b]), &home, None), Some(a.clone()));
+        assert_eq!(pick_root(&list(&[&b, &a]), &home, None), Some(b.clone()), "the host's order, not a sort");
+        assert_eq!(pick_root(&list(&[&home, &b.join("absent"), &a, &b]), &home, None), Some(a.clone()), "roots that name nothing are passed over");
+        for _ in 0..3 {
+            assert_eq!(pick_root(&list(&[&a, &b]), &home, None), Some(a.clone()), "the same answer every time");
+        }
+        // A root the host named wins over the project folder in the environment.
+        let mut roots = HostRoots::default();
+        roots.took_answer_in(&cursor_init(), &home, None);
+        let ask = roots.ask(&initialized(), "cursor", false).unwrap();
+        answered(&mut roots, &ask, list(&[&a, &b]), &home, None);
+        assert_eq!(roots.folder_in(&home, None, "cursor", Some(b.as_os_str())), Some(a));
+    }
+
+    #[test]
+    fn claude_code_or_a_folder_of_its_own_is_never_asked() {
+        let home = scratch("roots-cc-home");
+        let mut roots = HostRoots::default();
+        let mut init = cursor_init();
+        init["params"]["clientInfo"]["name"] = "claude-code".into();
+        roots.took_answer_in(&init, &home, None);
+        assert_eq!(roots.ask(&initialized(), "claude-code", false), None, "Claude Code is answered as before");
+        assert_eq!(roots.ask(&initialized(), "cursor", true), None, "the bridge's own folder already names it");
+        // A response with no ask out is never taken.
+        assert!(!roots.took_answer_in(&serde_json::json!({"jsonrpc":"2.0","id":"designless-bridge-roots-1","result":{"roots":[]}}), &home, None));
     }
 }

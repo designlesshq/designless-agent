@@ -55,7 +55,15 @@ pub async fn serve_stdio(auth: Box<dyn AuthProvider + Send + Sync>) -> Result<()
 
     tracing::info!(upstream = %upstream, attesting = integrity.is_some(), actor = %identity.actor, "proxy ready");
 
+    // What the host says about where it works, for a host that starts the
+    // bridge outside its workspace (workspace.rs).
+    let mut roots = crate::workspace::HostRoots::default();
+
     while let Some(frame) = reader.read_frame().await? {
+        // The host's answer to the bridge's own ask for its roots goes no further.
+        if roots.took_answer(&frame) {
+            continue;
+        }
         let id = frame.get("id").cloned();
         let integrity = integrity.as_ref();
         identity.learn_from(&frame);
@@ -78,7 +86,9 @@ pub async fn serve_stdio(auth: Box<dyn AuthProvider + Send + Sync>) -> Result<()
         // server's (attached_file.rs).
         // Which workspace this frame names (workspace.rs), read once, so what
         // is decided after the answer is what was sent.
-        let workspace = crate::workspace::header_value();
+        let own = crate::workspace::header_value();
+        let own_folder_names = own.is_some();
+        let workspace = own.or_else(|| roots.header_value(&identity.harness));
         let workspace = workspace.as_deref();
         let result = if let Some(answer) = attached_file::answer(&client, &editor, &*auth, identity, &frame).await {
             answer
@@ -87,6 +97,11 @@ pub async fn serve_stdio(auth: Box<dyn AuthProvider + Send + Sync>) -> Result<()
         } else {
             forward(&client, &upstream, &*auth, integrity, identity, workspace, &frame).await
         };
+        // Once the host says the session is ready, or that its roots changed,
+        // the bridge may ask it where it works.
+        if let Some(ask) = roots.ask(&frame, &identity.harness, own_folder_names) {
+            writer.write_frame(&ask).await?;
+        }
         if is_notification {
             if let Err(e) = result {
                 tracing::debug!(error = %e, "notification upstream result ignored");
@@ -724,6 +739,7 @@ mod a_bridge_in_its_own_process {
     use std::time::Duration;
 
     const CHILD: &str = "DESIGNLESS_TEST_CHILD_BRIDGE";
+    const PLACE: &str = "DESIGNLESS_TEST_CHILD_PLACE";
     const CLAUDE_ID: &str = "3f2c9a10-6b7d-4e21-9c55-0a1b2c3d4e5f";
     const CODEX_ID: &str = "0190abcd-0000-7000-8000-000000000001";
 
@@ -731,6 +747,11 @@ mod a_bridge_in_its_own_process {
     #[test]
     fn child_bridge_entry() {
         if std::env::var_os(CHILD).is_some() {
+            // A test that names a place: the bridge's home and the folder it was started in.
+            if std::env::var_os(PLACE).is_some() {
+                let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+                *crate::workspace::TEST_PLACE.lock().unwrap() = Some((home, std::env::current_dir().unwrap()));
+            }
             crate::main().unwrap();
         }
     }
@@ -1113,5 +1134,122 @@ mod a_bridge_in_its_own_process {
         let seen = run(&[], &[helper_initialize()]);
         assert_eq!(seen[0].header("x-designless-harness").as_deref(), Some("unknown/1"), "{}", seen[0].head);
         assert_eq!(seen[0].header("x-designless-session"), None);
+    }
+
+    // ── a host that names its workspace by its roots ──
+
+    /// What one conversation with the bridge saw: what reached the server for
+    /// each frame the host sent, and every frame the bridge wrote back.
+    struct Talk {
+        seen: Vec<Seen>,
+        written: Vec<serde_json::Value>,
+    }
+
+    /// Starts the bridge in `cwd` with `home` as its home, as `host` names
+    /// itself and offering roots, and walks the handshake. When the bridge asks
+    /// for the host's roots it is answered with `roots` (None: never answered).
+    /// Then one tool call.
+    fn talk(home: &std::path::Path, cwd: &std::path::Path, host: &str, roots: Option<serde_json::Value>) -> Talk {
+        let ipc = private_dir("ipc");
+        let sock = desktop(&ipc);
+        let (url, seen) = upstream();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["proxy::a_bridge_in_its_own_process::child_bridge_entry", "--exact", "--nocapture", "--test-threads=1"])
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .env(CHILD, "1")
+            .env(PLACE, "1")
+            .env("DESIGNLESS_BRIDGE_MODE", "anchored")
+            .env("DESIGNLESS_IPC_SOCKET", &sock)
+            .env("DESIGNLESS_MCP_URL", &url)
+            .env("DESIGNLESS_EDITOR_URL", url.replace("/mcp", "/functions/v1/less-editor"))
+            .env("DESIGNLESS_BRIDGE_LOG", "warn")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let (tx, written) = mpsc::channel::<serde_json::Value>();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                // The runner's own lines carry no JSON; the first reply follows its "test ... " prefix.
+                if let Some(at) = line.find('{') {
+                    let _ = tx.send(serde_json::from_str(&line[at..]).unwrap_or_else(|e| panic!("not JSON: {line:?} ({e})")));
+                }
+            }
+        });
+        let mut send = |f: &serde_json::Value| {
+            stdin.write_all(format!("{f}\n").as_bytes()).unwrap();
+            stdin.flush().unwrap();
+        };
+        let mut out = Talk { seen: Vec::new(), written: Vec::new() };
+        let init = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": { "roots": { "listChanged": false } }, "clientInfo": { "name": host, "version": "3.1" } } });
+        send(&init);
+        out.seen.push(seen.recv_timeout(Duration::from_secs(20)).expect("initialize reached the server"));
+        out.written.push(written.recv_timeout(Duration::from_secs(20)).expect("initialize answered"));
+        send(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        out.seen.push(seen.recv_timeout(Duration::from_secs(20)).expect("initialized reached the server"));
+        if let Ok(ask) = written.recv_timeout(Duration::from_millis(1500)) {
+            if let Some(roots) = &roots {
+                assert_eq!(ask["method"], "roots/list", "{ask}");
+                send(&serde_json::json!({ "jsonrpc": "2.0", "id": ask["id"], "result": { "roots": roots } }));
+            }
+            out.written.push(ask);
+        }
+        send(&serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "less_whoami", "arguments": {} } }));
+        let call = seen.recv_timeout(Duration::from_secs(20)).expect("the tool call reached the server");
+        assert!(call.body.contains("\"tools/call\""), "the host's answer never went up: {}", call.body);
+        out.seen.push(call);
+        out.written.push(written.recv_timeout(Duration::from_secs(20)).expect("the tool call answered"));
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "the server saw a request no frame asked for");
+        let _ = std::fs::remove_dir_all(&ipc);
+        out
+    }
+
+    fn uri(p: &std::path::Path) -> String {
+        format!("file://{}", p.to_str().unwrap().replace(' ', "%20"))
+    }
+
+    #[test]
+    fn cursor_naming_its_root_sends_the_fingerprint_a_claude_code_session_there_sends() {
+        let home = std::fs::canonicalize(private_dir("roots-home")).unwrap();
+        let project = home.join("Clients").join("Acme Studio");
+        std::fs::create_dir_all(&project).unwrap();
+        // Claude Code started in the project: named by its own folder, never asked, as on main.
+        let claude = talk(&home, &project, "claude-code", Some(serde_json::json!([])));
+        let expected = crate::workspace::header_value_in(&home, &project, None).expect("the project names a workspace");
+        for s in &claude.seen {
+            assert_eq!(s.header("x-designless-workspace"), Some(expected.clone()), "{}", s.head);
+        }
+        assert_eq!(claude.written.len(), 2, "only the replies owed: {:?}", claude.written);
+        assert!(claude.written.iter().all(|w| w.get("method").is_none()), "{:?}", claude.written);
+        // Cursor started where nothing is named, naming the project as its root.
+        let cursor = talk(&home, std::path::Path::new("/"), "Cursor", Some(serde_json::json!([{ "uri": uri(&project), "name": "Acme Studio" }])));
+        assert_eq!(cursor.seen[0].header("x-designless-workspace"), None, "nothing named before the host says");
+        assert_eq!(cursor.written[1]["method"], "roots/list", "{:?}", cursor.written);
+        assert_eq!(cursor.seen[2].header("x-designless-workspace"), Some(expected), "{}", cursor.seen[2].head);
+        assert!(!cursor.seen[2].head.to_ascii_lowercase().contains("acme"), "the folder never travels: {}", cursor.seen[2].head);
+        assert_eq!(cursor.written[2], serde_json::json!({ "jsonrpc": "2.0", "id": 2, "result": stub_result(&serde_json::json!({ "method": "tools/call", "id": 2 })) }));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cursor_naming_no_root_or_only_its_home_sends_no_workspace() {
+        let home = std::fs::canonicalize(private_dir("roots-none")).unwrap();
+        for roots in [None, Some(serde_json::json!([])), Some(serde_json::json!([{ "uri": uri(&home) }]))] {
+            let t = talk(&home, std::path::Path::new("/"), "Cursor", roots.clone());
+            for s in &t.seen {
+                assert_eq!(s.header("x-designless-workspace"), None, "{roots:?}: {}", s.head);
+                assert!(s.header("x-designless-harness").is_some_and(|h| h.starts_with("cursor")), "the other facts still travel");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
