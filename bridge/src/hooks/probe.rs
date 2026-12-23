@@ -35,11 +35,26 @@ pub struct Probe {
     pub sessions: Vec<J>,
     pub attn_dark: Option<f64>,
     pub unknown: Option<String>,
+    /// How old the desktop says its copy was when it answered, in ms: the
+    /// time since it read the server, measured by the desktop on this Mac's
+    /// own clock. Zero for a copy it read for this answer.
+    pub age_ms: f64,
+    /// When this answer arrived, on this Mac's clock. None when the copy did
+    /// not come over the socket.
+    pub received_at: Option<f64>,
 }
 
 impl Probe {
     pub fn count(&self) -> usize {
         self.sessions.len()
+    }
+    /// The copy's age at `now`, which must be read from the same clock as
+    /// `received_at`. Both ends of every span here are this Mac's, so a Mac
+    /// clock that is off by days gives the same age. A time from the server
+    /// is never used: it is another machine's clock.
+    pub fn age_at(&self, now: f64) -> f64 {
+        let since = self.received_at.map_or(0.0, |r| now - r);
+        self.age_ms + if since.is_finite() { since.max(0.0) } else { 0.0 }
     }
     fn unknown(reason: impl Into<String>) -> Self {
         Probe { unknown: Some(reason.into()), ..Default::default() }
@@ -230,7 +245,7 @@ pub async fn probe_inbox_within(budget_ms: u64) -> Probe {
         return Probe::default();
     }
     match tokio::time::timeout(Duration::from_millis(budget_ms), ask(&sp.sock)).await {
-        Ok(p) => p,
+        Ok(p) => Probe { received_at: Some(js::now_ms()), ..p },
         Err(_) => Probe::unknown(format!("timeout after {budget_ms}ms")),
     }
 }
@@ -266,7 +281,12 @@ pub fn read_frame(line: &str) -> Probe {
     let op = js::get(Some(&frame), "op");
     if matches!(op, Some(J::Str(s)) if s == "inbox") {
         let sessions = sanitize_inbox_rows(js::get(Some(&frame), "sessions"));
-        return Probe { sessions, attn_dark: dark_count(js::get(Some(&frame), "attn_dark")), unknown: None };
+        // A copy the desktop answered from memory says how old it is.
+        let age_ms = match js::get(Some(&frame), "age_ms") {
+            Some(J::Num(n)) if n.is_finite() && *n >= 0.0 => *n,
+            _ => 0.0,
+        };
+        return Probe { sessions, attn_dark: dark_count(js::get(Some(&frame), "attn_dark")), unknown: None, age_ms, received_at: None };
     }
     // denied / no_session / no_session_stale / error: refusals, not emptiness.
     let name = if js::truthy(op) { js::to_string(op) } else { "unknown".into() };
@@ -820,6 +840,12 @@ pub fn held_elsewhere(row: &J, me: &Me) -> bool {
 /// window: a request held for another session then, or for the members of a
 /// job when the read names no session, may be this session's to take now.
 pub fn served_request_line<'a>(row: &'a J, me: &Me) -> Option<&'a str> {
+    served_line_and_key(row, me).map(|(line, _)| line)
+}
+
+/// The served line and whose it is: this session's own (true) or every other
+/// session's (false).
+fn served_line_and_key<'a>(row: &'a J, me: &Me) -> Option<(&'a str, bool)> {
     let line = js::get(Some(row), "request_line");
     let Some(J::Obj(_)) = line else { return None };
     let text = |v: Option<&'a J>| match v {
@@ -827,7 +853,63 @@ pub fn served_request_line<'a>(row: &'a J, me: &Me) -> Option<&'a str> {
         _ => None,
     };
     let mine = me.name.as_deref().and_then(|name| text(js::get(js::get(line, "for"), name)));
-    mine.or_else(|| text(js::get(line, "others"))).filter(|t| clean_served_line(t))
+    match mine {
+        Some(t) => Some((t, true)),
+        None => text(js::get(line, "others")).map(|t| (t, false)),
+    }
+    .filter(|(t, _)| clean_served_line(t))
+}
+
+/// What the server's list beside a printed line says this session is told to
+/// take on a row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Take {
+    /// No list to go by: no line is printed, the row has no list (a server
+    /// that predates it), or the list is malformed. Counted as before.
+    Counted,
+    /// The request numbers the printed line tells this session to take,
+    /// without those it declined. A line that says to leave them lists none.
+    Listed(Vec<f64>),
+    /// The copy is older than the server said the list stays right for. It
+    /// tells this session to take nothing, and the next copy decides.
+    Stale,
+}
+
+/// The list the server serves beside the line this session is printed, read
+/// from the same key: its own entry when its own line is printed, else the
+/// one for every other session. `copy_age_ms` is the copy's age on this
+/// Mac's clock (`Probe::age_at`). A null `valid_for_s` never goes stale; a
+/// number that is not above zero, or anything malformed, is no list at all.
+pub fn served_take(row: &J, me: &Me, copy_age_ms: f64) -> Take {
+    let Some((_, mine)) = served_line_and_key(row, me) else { return Take::Counted };
+    let take = js::get(js::get(Some(row), "request_line"), "take");
+    let Some(J::Obj(_)) = take else { return Take::Counted };
+    let valid_ms = match js::get(take, "valid_for_s") {
+        Some(J::Null) => None,
+        Some(J::Num(n)) if n.is_finite() && *n > 0.0 => Some(n * 1000.0),
+        // Not above zero is no list, so a copy is never stale on arrival and gone quiet.
+        _ => return Take::Counted,
+    };
+    let list = if mine { me.name.as_deref().and_then(|name| js::get(js::get(take, "for"), name)) } else { js::get(take, "others") };
+    let Some(J::Arr(list)) = list else { return Take::Counted };
+    let mut seqs: Vec<f64> = Vec::new();
+    for v in list {
+        match v {
+            J::Num(n) if n.is_finite() => {
+                if !seqs.contains(n) {
+                    seqs.push(*n)
+                }
+            }
+            _ => return Take::Counted,
+        }
+    }
+    // An age that cannot be read is past any list.
+    if valid_ms.is_some_and(|v| copy_age_ms > v || copy_age_ms.is_nan()) {
+        return Take::Stale;
+    }
+    // A request this session declined is never its to take, whatever a list says.
+    let declined = |seq: f64| pending_requests(row).is_some_and(|r| r.iter().any(|q| declined_by_me(q, me) && matches!(js::get(Some(q), "seq"), Some(J::Num(n)) if *n == seq)));
+    Take::Listed(seqs.into_iter().filter(|s| !declined(*s)).collect())
 }
 
 /// The longest served line the bridge prints, in characters: the server's
@@ -885,11 +967,13 @@ pub struct Opts {
     pub watcher_live: bool,
     /// Who is reading: a request held for another session is not theirs to hear about.
     pub me: Me,
+    /// The copy's age, as `Probe::age_at` gives it.
+    pub copy_age_ms: f64,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { include_attention: true, attn_dark: None, watcher_live: false, me: Me::default() }
+        Opts { include_attention: true, attn_dark: None, watcher_live: false, me: Me::default(), copy_age_ms: 0.0 }
     }
 }
 
@@ -988,8 +1072,13 @@ pub fn summarize_inbox(sessions: &[J], cwd: &str, opts: Opts) -> String {
         let mut open = pending.map_or(0, |r| r.iter().filter(|q| open_to(q, &opts.me)).count());
         // Where the server serves a line for this session, the bridge relays
         // it in place of its own sentence.
-        let line = served_request_line(s, &opts.me);
-        if let Some(line) = line {
+        let mut line = served_request_line(s, &opts.me);
+        // A copy older than its list says nothing about the row's requests:
+        // neither the server's line nor the bridge's own.
+        if pending.is_some() && served_take(s, &opts.me, opts.copy_age_ms) == Take::Stale {
+            open = 0;
+            line = None;
+        } else if let Some(line) = line {
             open = 1;
             served.push(line);
         }

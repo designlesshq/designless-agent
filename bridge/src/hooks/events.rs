@@ -173,9 +173,13 @@ read the real inbox with the canvas-inbox tool (less_canvas_inbox) before treati
     if probe.count() == 0 {
         return emit("SessionStart", &format!("{reg}{}", want_watch(made)));
     }
-    let text = probe::summarize_inbox(&probe.sessions, cwd, probe::Opts { watcher_live: live, me, ..probe::Opts::default() });
+    let copy_age_ms = probe.age_at(me.now);
+    // A row held back as stale says nothing now, and the watcher is what
+    // brings the next copy's answer: so it is asked for.
+    let held_back = !watch::stale_rows(&probe.sessions, &me, copy_age_ms).is_empty();
+    let text = probe::summarize_inbox(&probe.sessions, cwd, probe::Opts { watcher_live: live, copy_age_ms, me, ..probe::Opts::default() });
     if text.is_empty() {
-        return emit("SessionStart", &format!("{reg}{}", want_watch(made)));
+        return emit("SessionStart", &format!("{reg}{}", want_watch(made || held_back)));
     }
     emit("SessionStart", &format!("Designless canvas (waiting edits): {text} {reg}{}", want_watch(true)))
 }
@@ -416,7 +420,9 @@ pub fn arm_asked_this_turn(home: &str, sid: &J) -> bool {
 fn note_seen(home: &str, sid: Option<&J>, probe: &Probe, me: &Me) {
     let Some(sid) = sid.filter(|s| js::truthy(Some(s))) else { return };
     if probe.unknown.is_none() {
-        marker::write_seen(home, sid, watch::seen_json(&watch::work_of(&probe.sessions, me)), js::now_ms());
+        let before = watch::seen_from_json(marker::read_seen(home, sid).as_ref());
+        let (_, record) = watch::told_of(&probe.sessions, me, probe.age_at(me.now), &before);
+        marker::write_seen(home, sid, watch::seen_json(&record), js::now_ms());
     }
 }
 
@@ -472,7 +478,7 @@ pub fn notified_text(cwd: &str, sid: Option<&J>, probe: &Probe, env: &Env) -> Op
         Some(s) => watch::seen_from_json(marker::read_seen(&env.home, s).as_ref()),
         None => Vec::new(),
     };
-    let fresh = watch::news(&told, &watch::work_of(&probe.sessions, &me));
+    let (fresh, _) = watch::told_of(&probe.sessions, &me, probe.age_at(me.now), &told);
     note_seen(&env.home, sid, probe, &me);
     let slice = watch::with_news(&probe.sessions, &fresh);
     if slice.is_empty() {
@@ -480,7 +486,7 @@ pub fn notified_text(cwd: &str, sid: Option<&J>, probe: &Probe, env: &Env) -> Op
     }
     let watcher_live = marker::is_armed(&env.home, sid, js::now_ms());
     // As the watcher says it: what waits on the user is the person's turn's to say.
-    let text = probe::summarize_inbox(&slice, cwd, probe::Opts { include_attention: false, attn_dark: None, watcher_live, me });
+    let text = probe::summarize_inbox(&slice, cwd, probe::Opts { include_attention: false, attn_dark: None, watcher_live, copy_age_ms: probe.age_at(me.now), me });
     if text.is_empty() {
         return None;
     }
@@ -511,7 +517,7 @@ read less_canvas_inbox, this turn and every turn while it stays unanswered. {MIS
     }
     let include_attention = attention_gate(&env.home, sid, &probe::attention_digest(&probe.sessions, probe.attn_dark));
     let watcher_live = marker::is_armed(&env.home, sid, js::now_ms());
-    let text = probe::summarize_inbox(&probe.sessions, cwd, probe::Opts { include_attention, attn_dark: probe.attn_dark, watcher_live, me });
+    let text = probe::summarize_inbox(&probe.sessions, cwd, probe::Opts { include_attention, attn_dark: probe.attn_dark, watcher_live, copy_age_ms: probe.age_at(me.now), me });
     if text.is_empty() {
         return None;
     }
@@ -1478,5 +1484,158 @@ mod tests {
         assert!(!at(r#"{"turn_id":""}"#) && !at("null"));
         // Claude Code always lists its background tasks: a turn it names is still its own.
         assert!(!at(r#"{"session_id":"0c1d2e3f","turn_id":"9c1f7e2a","stop_hook_active":false,"background_tasks":[]}"#));
+    }
+
+    // ── the server's list of what each line tells its reader to take ──
+    const LEAVE: &str = "leave-line fixture";
+    const TAKE_OTHERS: &str = "1 request(s) on \"Deck\" are open to any agent session, this one included: take them now with less_canvas_ops action 'claim'.";
+    /// A row with request 8, offered as given, and `extra` raw JSON fields.
+    fn take_row(to: Option<&str>, until: Option<f64>, declined: &str, extra: &str) -> J {
+        let q = |v: Option<String>| v.map(|v| js::stringify(&J::Str(v))).unwrap_or_else(|| "null".into());
+        let extra = if extra.is_empty() { String::new() } else { format!(",{extra}") };
+        js::parse(&format!(
+            r#"{{"session_id":"a","title":"Deck","n_artefact":1,"n_undelivered":1,"latest_seq":8,"n_value_artefact":0,"n_value_undelivered":0,"latest_value_seq":null,"requests":[{{"seq":8,"kind":"fit_slide","offered_to":{},"offered_until":{},"declined_by":{declined}}}]{extra}}}"#,
+            q(to.map(str::to_string)),
+            q(until.map(js::iso_string))
+        ))
+        .unwrap()
+    }
+    fn others_line(line: &str, list: &str, valid: &str) -> String {
+        format!(r#""request_line":{{"for":{{}},"others":{},"take":{{"for":{{}},"others":{list},"valid_for_s":{valid}}}}}"#, js::stringify(&J::Str(line.into())))
+    }
+    fn seen_sessions(h: &str, sid: &str) -> String {
+        let body = std::fs::read_to_string(format!("{h}/.designless/watch/{sid}.seen.json")).unwrap();
+        js::stringify(js::get(js::parse(&body).as_ref(), "sessions").unwrap())
+    }
+
+    #[test]
+    fn with_no_served_line_a_list_changes_no_byte_any_hook_says_or_records() {
+        let now = js::now_ms();
+        let soon = Some(now + 60_000.0);
+        let list = r#""take":{"for":{},"others":[8],"valid_for_s":60}"#;
+        let q = |v: &str| js::stringify(&J::Str(v.into()));
+        // (the row without a list, the same row with one)
+        let pairs: Vec<(J, J)> = vec![
+            // An older server: no line at all.
+            (take_row(None, None, "[]", ""), take_row(None, None, "[]", &format!(r#""request_line":{{"for":{{}},"others":null,{list}}}"#))),
+            (take_row(Some("codex:9f8e7d6c"), soon, "[]", ""), take_row(Some("codex:9f8e7d6c"), soon, "[]", &format!(r#""request_line":{{"for":{{}},"others":null,{list}}}"#))),
+            // A line that is not clean is not printed.
+            (
+                take_row(None, None, "[]", &format!(r#""request_line":{{"for":{{}},"others":{}}}"#, q("two\nlines"))),
+                take_row(None, None, "[]", &format!(r#""request_line":{{"for":{{}},"others":{},{list}}}"#, q("two\nlines"))),
+            ),
+            // A document a conversation holds for another session.
+            (
+                take_row(None, None, "[]", r#""hold":{"state":"held","n_takeable_for":{"claude:5e5e5e5e":1},"n_takeable_others":0}"#),
+                take_row(None, None, "[]", &format!(r#""hold":{{"state":"held","n_takeable_for":{{"claude:5e5e5e5e":1}},"n_takeable_others":0}},"request_line":{{"for":{{}},"others":null,{list}}}"#)),
+            ),
+        ];
+        for (i, (bare, listed)) in pairs.into_iter().enumerate() {
+            let said = |row: J, tag: &str| {
+                let h = home(&format!("nolist-{tag}-{i}"));
+                let e = env(&h);
+                let sid = s("sess-nolist");
+                // An old copy, so a stale list would show if it were read.
+                let p = Probe { sessions: vec![row], age_ms: 600_000.0, ..Default::default() };
+                let start = session_start_text("/tmp", Some(&sid), false, None, &p, &e, true);
+                let seen_start = seen_sessions(&h, "sess-nolist");
+                std::fs::remove_file(format!("{h}/.designless/watch/sess-nolist.seen.json")).unwrap();
+                let turn = wake_text("/tmp", Some(&sid), &p, &e);
+                let seen_turn = seen_sessions(&h, "sess-nolist");
+                std::fs::remove_file(format!("{h}/.designless/watch/sess-nolist.seen.json")).unwrap();
+                let notified = notified_text("/tmp", Some(&sid), &p, &e);
+                let seen_notified = seen_sessions(&h, "sess-nolist");
+                let st = watch::State { name: Me::session(Some(&sid)).name, ..Default::default() };
+                let (voice, next) = watch::step(&p, &st, "/tmp", now);
+                (start, seen_start, turn, seen_turn, notified, seen_notified, voice, js::stringify(&watch::seen_json(&next.seen)))
+            };
+            assert_eq!(said(bare, "bare"), said(listed, "listed"), "row {i}");
+        }
+    }
+
+    #[test]
+    fn the_hook_and_the_watcher_record_the_same_thing() {
+        let now = js::now_ms();
+        let told = vec![("a".to_string(), watch::Work { untaken: 1.0, notes: 0.0, seq: Some(8.0) })];
+        // (the row, the copy's age, what was told before it)
+        type Told = Vec<(String, watch::Work)>;
+        let cases: Vec<(J, f64, Told)> = vec![
+            (take_row(None, None, "[]", &others_line(TAKE_OTHERS, "[8]", "null")), 0.0, vec![]),
+            (take_row(Some("codex:9f8e7d6c"), Some(now + 60_000.0), "[]", &others_line(LEAVE, "[]", "60")), 0.0, vec![]),
+            (take_row(Some("codex:9f8e7d6c"), Some(now - 10_000.0), "[]", &others_line(LEAVE, "[]", "60")), 70_000.0, vec![]),
+            (take_row(Some("codex:9f8e7d6c"), Some(now - 10_000.0), "[]", &others_line(LEAVE, "[]", "60")), 70_000.0, told.clone()),
+            (take_row(None, None, "[]", &others_line(TAKE_OTHERS, "[8]", "0")), 0.0, vec![]),
+            (take_row(None, None, "[]", ""), 0.0, vec![]),
+        ];
+        for (i, (row, age_ms, before)) in cases.into_iter().enumerate() {
+            let h = home(&format!("writers-{i}"));
+            let sid = s("sess-writers");
+            if !before.is_empty() {
+                marker::write_seen(&h, &sid, watch::seen_json(&before), now);
+            }
+            let p = Probe { sessions: vec![row], age_ms, ..Default::default() };
+            let _ = wake_text("/tmp", Some(&sid), &p, &env(&h));
+            let st = watch::State { seen: before, name: Me::session(Some(&sid)).name, ..Default::default() };
+            let watcher = watch::step(&p, &st, "/tmp", now).1;
+            assert_eq!(seen_sessions(&h, "sess-writers"), js::stringify(&watch::seen_json(&watcher.seen)), "case {i}");
+        }
+    }
+
+    #[test]
+    fn a_leave_line_at_the_turn_records_nothing_and_a_stale_one_says_no_take() {
+        let now = js::now_ms();
+        let h = home("leave-turn");
+        let e = env(&h);
+        let sid = s("sess-leave");
+        // Fresh: the server's own words, and nothing recorded as told.
+        let fresh = Probe { sessions: vec![take_row(Some("codex:9f8e7d6c"), Some(now + 50_000.0), "[]", &others_line(LEAVE, "[]", "60"))], ..Default::default() };
+        let out = ctx(&wake_text("/tmp", Some(&sid), &fresh, &e).unwrap());
+        assert!(out.contains(LEAVE), "{out}");
+        assert_eq!(seen_sessions(&h, "sess-leave"), "[]");
+        // The same copy 70 s on, its window passed by this Mac's clock: past
+        // its list, so no take of any kind, and still nothing told.
+        let stale = Probe { sessions: vec![take_row(Some("codex:9f8e7d6c"), Some(now - 10_000.0), "[]", &others_line(LEAVE, "[]", "60"))], age_ms: 70_000.0, ..Default::default() };
+        assert_eq!(wake_text("/tmp", Some(&sid), &stale, &e), None);
+        assert_eq!(seen_sessions(&h, "sess-leave"), "[]");
+        let start = ctx(&session_start_text("/tmp", Some(&sid), false, None, &stale, &e, true));
+        assert!(!start.contains("request(s)"), "{start}");
+        // The next fresh copy, which lists it: said and recorded once.
+        let take = Probe { sessions: vec![take_row(Some("codex:9f8e7d6c"), Some(now - 10_000.0), "[]", &others_line(TAKE_OTHERS, "[8]", "null"))], ..Default::default() };
+        let out = notified_text("/tmp", Some(&sid), &take, &e).map(|o| ctx(&o)).unwrap();
+        assert!(out.contains(TAKE_OTHERS), "{out}");
+        assert_eq!(seen_sessions(&h, "sess-leave"), r#"[["a",1,0,8]]"#);
+        assert_eq!(notified_text("/tmp", Some(&sid), &take, &e), None, "once");
+    }
+
+    #[test]
+    fn a_session_that_starts_on_a_stale_copy_is_asked_for_the_watcher() {
+        let now = js::now_ms();
+        let stale_row = || take_row(Some("codex:9f8e7d6c"), Some(now - 10_000.0), "[]", &others_line(LEAVE, "[]", "60"));
+        let edit = js::obj(vec![("session_id", s("b")), ("n_artefact", J::Num(1.0)), ("title", s("Other"))]);
+        let sid = s("sess-stale-start");
+        let ask = |h: &str| format!(" {}", arm_line("sess-stale-start", &env(h)));
+        // With other start text: the edit is said, and the watcher asked for.
+        let h = home("stale-start-a");
+        let p = Probe { sessions: vec![stale_row(), edit], age_ms: 70_000.0, ..Default::default() };
+        let out = ctx(&session_start_text("/tmp", Some(&sid), false, None, &p, &env(&h), true));
+        assert!(out.starts_with("Designless canvas (waiting edits): 1 edit(s) are waiting"), "{out}");
+        assert!(out.ends_with(&ask(&h)) && !out.contains("request(s)") && !out.contains(LEAVE), "{out}");
+        // With nothing else to say: still asked, word for word, and nothing recorded.
+        let h = home("stale-start-b");
+        let p = Probe { sessions: vec![stale_row()], age_ms: 70_000.0, ..Default::default() };
+        assert_eq!(ctx(&session_start_text("/tmp", Some(&sid), false, None, &p, &env(&h), true)), format!("{REGISTER}{}", ask(&h)));
+        assert_eq!(seen_sessions(&h, "sess-stale-start"), "[]");
+        // A watcher already running: no ask.
+        let h = home("stale-start-c");
+        assert!(marker::arm(&h, &sid, js::now_ms()));
+        assert_eq!(ctx(&session_start_text("/tmp", Some(&sid), false, None, &p, &env(&h), true)), REGISTER);
+        // An empty inbox in a folder with no canvas still asks nothing, as before.
+        let h = home("stale-start-d");
+        assert_eq!(ctx(&session_start_text("/tmp", Some(&sid), false, None, &Probe::default(), &env(&h), true)), REGISTER);
+        // The same row on a fresh copy says its line and asks nothing more than before.
+        let h = home("stale-start-e");
+        let fresh = Probe { sessions: vec![take_row(Some("codex:9f8e7d6c"), Some(now + 50_000.0), "[]", &others_line(LEAVE, "[]", "60"))], ..Default::default() };
+        let out = ctx(&session_start_text("/tmp", Some(&sid), false, None, &fresh, &env(&h), true));
+        assert!(out.contains(LEAVE), "{out}");
     }
 }
