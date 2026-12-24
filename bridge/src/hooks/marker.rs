@@ -21,6 +21,15 @@
 //! it by removing it, which exactly one caller can do; a watcher that starts
 //! removes it too, since it answers the line.
 //!
+//! **A turn the line started** (`<session>.wake`): written when that turn takes
+//! the line. A watcher that starts removes it, since it answers the line again,
+//! and the turn's end takes it: still there means no watcher was started in
+//! that turn.
+//!
+//! **A turn under way** (`<session>.turn`): written at every prompt, removed
+//! when a turn ends without being held. A prompt that finds it is inside a
+//! turn already, or follows one that never ended, and marks nothing.
+//!
 //! Never fails: an unreadable file reads as "not armed" or "nobody there".
 
 use super::js::{self, J};
@@ -113,6 +122,43 @@ pub fn note_line(home: &str, session: &J) -> bool {
 /// Take the line, if one is waiting. True for exactly one caller.
 pub fn take_line(home: &str, session: &J) -> bool {
     js::truthy(Some(session)) && std::fs::remove_file(line_path(home, session)).is_ok()
+}
+
+pub fn wake_path(home: &str, session: &J) -> String {
+    js::join(&[&watch_dir(home), &format!("{}.wake", sanitize_id(&js::to_string(Some(session))))])
+}
+
+/// The turn a watcher's line started is under way. A watcher that starts
+/// answers it, and the turn's end takes it.
+pub fn note_wake(home: &str, session: &J) -> bool {
+    js::truthy(Some(session)) && std::fs::create_dir_all(watch_dir(home)).is_ok() && std::fs::write(wake_path(home, session), "").is_ok()
+}
+
+/// Take the mark, if there is one. True for exactly one caller.
+pub fn take_wake(home: &str, session: &J) -> bool {
+    js::truthy(Some(session)) && std::fs::remove_file(wake_path(home, session)).is_ok()
+}
+
+pub fn turn_path(home: &str, session: &J) -> String {
+    js::join(&[&watch_dir(home), &format!("{}.turn", sanitize_id(&js::to_string(Some(session))))])
+}
+
+/// A turn begins. True when one was already open: a prompt that arrives inside
+/// a running turn, or after a turn whose end never came (an interrupted turn).
+pub fn open_turn(home: &str, session: &J) -> bool {
+    if !js::truthy(Some(session)) {
+        return true;
+    }
+    let was = std::path::Path::new(&turn_path(home, session)).exists();
+    let _ = std::fs::create_dir_all(watch_dir(home)).and_then(|_| std::fs::write(turn_path(home, session), ""));
+    was
+}
+
+/// The turn has ended and nothing holds it.
+pub fn close_turn(home: &str, session: &J) {
+    if js::truthy(Some(session)) {
+        let _ = std::fs::remove_file(turn_path(home, session));
+    }
 }
 
 pub fn seen_path(home: &str, session: &J) -> String {
@@ -266,5 +312,31 @@ mod tests {
         let h = scratch_home("i");
         note_activity(&h, 1_759_670_000_123.0);
         assert_eq!(std::fs::read_to_string(activity_path(&h)).unwrap(), r#"{"at":1759670000123}"#);
+    }
+
+    #[test]
+    fn a_wake_turn_is_taken_once_and_a_starting_watcher_answers_it() {
+        let h = scratch_home("w");
+        let s = sid("s-w");
+        assert!(!take_wake(&h, &s), "no mark until a turn the watcher's line started");
+        assert!(note_wake(&h, &s));
+        assert!(take_wake(&h, &s), "the turn's end takes it");
+        assert!(!take_wake(&h, &s), "exactly once");
+        assert!(note_wake(&h, &s));
+        assert!(take_wake(&h, &s) && !std::path::Path::new(&wake_path(&h, &s)).exists());
+        assert!(!note_wake(&h, &J::Str(String::new())), "no session, no mark");
+        assert!(wake_path(&h, &s).ends_with("s-w.wake") && wake_path(&h, &s).starts_with(&watch_dir(&h)));
+    }
+
+    #[test]
+    fn a_turn_is_open_from_its_prompt_until_it_is_closed() {
+        let h = scratch_home("t");
+        let s = sid("s-t");
+        assert!(!open_turn(&h, &s), "nothing under way");
+        assert!(open_turn(&h, &s), "a prompt inside it");
+        close_turn(&h, &s);
+        assert!(!open_turn(&h, &s));
+        assert!(open_turn(&h, &J::Str(String::new())), "no session: counted as under way, so nothing is marked");
+        assert!(turn_path(&h, &s).ends_with("s-t.turn"));
     }
 }

@@ -464,6 +464,7 @@ pub async fn run(args: &[String], env: &Env) -> i32 {
     }
     // Whatever line came before this watcher, it answers.
     marker::take_line(&env.home, &sid);
+    marker::take_wake(&env.home, &sid);
     let cwd = js::process_cwd().unwrap_or_default();
     if let Ok(c) = std::ffi::CString::new(marker::marker_path(&env.home, &sid)) {
         let _ = MARKER.set(c);

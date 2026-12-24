@@ -447,14 +447,47 @@ pub async fn canvas_wake(raw: &str, env: &Env) -> Option<String> {
     // watcher, so the ask stays spent; any other such turn opens it again, as
     // a watcher that ended without a line asked for nothing.
     let notified = started_by_a_task(js::get(Some(&input), "prompt"));
-    if !notified || !took_watchers_line(&env.home, sid.as_ref()) {
-        note_turn(&env.home, sid.as_ref());
-    }
+    note_prompt_turn(&env.home, sid.as_ref(), js::get(Some(&input), "prompt"));
     let probe = probe::probe_inbox().await;
     if notified {
         return notified_text(&cwd, sid.as_ref(), &probe, env);
     }
     wake_text(&cwd, sid.as_ref(), &probe, env)
+}
+
+/// A prompt. A turn a finished background command starts takes the
+/// watcher's line, if one waits, which already asked for the next watcher (so
+/// the ask stays spent, as before); any other turn opens the ask again. Only a
+/// turn the watcher's own notice starts, with its line waiting and no turn
+/// already under way, is marked, so its end can tell whether a watcher was
+/// started in it; every other prompt clears the mark. True when marked.
+pub fn note_prompt_turn(home: &str, sid: Option<&J>, prompt: Option<&J>) -> bool {
+    let took = started_by_a_task(prompt) && took_watchers_line(home, sid);
+    let mut marked = false;
+    if let Some(sid) = sid.filter(|s| js::truthy(Some(s))) {
+        let under_way = marker::open_turn(home, sid);
+        marked = took && !under_way && the_watchers_own_notice(prompt);
+        if marked {
+            marker::note_wake(home, sid);
+        } else {
+            marker::take_wake(home, sid);
+        }
+    }
+    if !took {
+        note_turn(home, sid);
+    }
+    marked
+}
+
+/// What Claude Code says when the one-shot watcher, started as the ask
+/// describes it, exits after its line. Another command, a watcher that
+/// failed, or a notice it cannot be told from, is not it.
+const WATCHERS_NOTICE: &str = "<status>completed</status>\n<summary>Background command \"Designless Agent\" completed (exit code 0)</summary>";
+
+fn the_watchers_own_notice(prompt: Option<&J>) -> bool {
+    let Some(J::Str(p)) = prompt else { return false };
+    started_by_a_task(prompt)
+        && p.split("<task-notification>").skip(1).any(|n| n.split("</task-notification>").next().is_some_and(|n| n.contains(WATCHERS_NOTICE)))
 }
 
 /// A background command that finishes starts a turn with its notification
@@ -526,22 +559,110 @@ read less_canvas_inbox, this turn and every turn while it stays unanswered. {MIS
 
 // ── the stop ────────────────────────────────────────────────────────────────
 
-pub async fn drain_check(raw: &str, _env: &Env) -> Option<String> {
+pub async fn drain_check(raw: &str, env: &Env) -> Option<String> {
+    drain_check_as(raw, env, std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref()).await
+}
+
+/// The turn end, for a host that names itself `entrypoint`.
+pub async fn drain_check_as(raw: &str, env: &Env, entrypoint: Option<&str>) -> Option<String> {
     let data = js::parse(raw).filter(|v| !matches!(v, J::Null))?;
-    if js::truthy(js::get(Some(&data), "stop_hook_active")) {
-        return None; // already continuing - never loop
+    let out = match turn_end(&data, env, entrypoint, js::now_ms()) {
+        TurnEnd::Silent => None,
+        TurnEnd::Check { ask, cwd } => hold_text(ask, page_edits(cwd, &data).await),
+    };
+    if out.is_none() {
+        close_turn(&env.home, &data);
     }
+    out
+}
+
+/// A turn that ends unheld is over; a held one goes on.
+pub fn close_turn(home: &str, data: &J) {
+    if let Some(sid) = js::get(Some(data), "session_id").filter(|s| js::truthy(Some(s))) {
+        marker::close_turn(home, sid);
+    }
+}
+
+/// What the turn's end may do: nothing, or look, with the watcher's ask when
+/// the turn the watcher's line started is ending with no watcher listening.
+#[derive(Debug, PartialEq)]
+pub enum TurnEnd {
+    Silent,
+    Check { ask: Option<String>, cwd: Option<String> },
+}
+
+/// Decided from the host's input and the watch files alone, with no inbox
+/// read, so a slow or closed desktop app cannot delay or change it.
+pub fn turn_end(data: &J, env: &Env, entrypoint: Option<&str>, now: f64) -> TurnEnd {
+    let input = Some(data);
+    if js::truthy(js::get(input, "stop_hook_active")) {
+        return TurnEnd::Silent; // already continuing - never loop
+    }
+    let sid = js::get(input, "session_id").filter(|s| js::truthy(Some(s)));
+    // Taken at every turn end, so the ask is made at most once a turn.
+    let woke = sid.is_some_and(|s| marker::take_wake(&env.home, s));
     // The work is already in this session's own Designless agent's hands: a
     // hold would set the session racing it for the same edit.
-    if own_agent_at_work(Some(&data)) {
-        return None;
+    if own_agent_at_work(input) || codex_turn_end(input) {
+        return TurnEnd::Silent;
     }
-    if codex_turn_end(Some(&data)) {
-        return None;
-    }
-    let cwd = js::nonempty_str(js::get(Some(&data), "cwd"))?.to_string();
-    let probe = probe::probe_inbox().await;
-    drain_text(&cwd, &probe, &Me::session(js::get(Some(&data), "session_id")))
+    let ask = (woke && sid.is_some() && stopped_listening(data, &env.home, entrypoint, now))
+        .then(|| arm_line(&js::to_string(sid), env));
+    let cwd = js::nonempty_str(js::get(input, "cwd")).map(str::to_string);
+    TurnEnd::Check { ask, cwd }
+}
+
+/// The turn the watcher's line started is ending and nothing is listening: no
+/// watcher was started in it (that would have taken the mark), none is alive,
+/// and none the host still runs is on its way to starting. Only in Claude
+/// Code, which lists the session's background tasks at every turn end, and
+/// only where a person runs it: the desktop app or the terminal. Any other
+/// run, a script's or one this cannot name, ends as it always has.
+fn stopped_listening(data: &J, home: &str, entrypoint: Option<&str>, now: f64) -> bool {
+    let input = Some(data);
+    let interactive = entrypoint.is_some_and(|e| PEOPLE.contains(&e));
+    interactive
+        && matches!(js::get(input, "background_tasks"), Some(J::Arr(_)))
+        && !in_sub_agent(input)
+        && !marker::is_armed(home, js::get(input, "session_id"), now)
+        && !watcher_task_running(input)
+}
+
+/// Is a watcher among the background tasks the host still runs? A watcher
+/// started as the turn's last call may not have reached its own marker yet.
+pub fn watcher_task_running(input: Option<&J>) -> bool {
+    let Some(J::Arr(tasks)) = js::get(input, "background_tasks") else { return false };
+    tasks.iter().any(|t| {
+        let t = Some(t);
+        let ours = match js::get(t, "command") {
+            Some(J::Str(c)) => c.contains("inbox-watch") && c.contains("--once"),
+            None => matches!(js::get(t, "description"), Some(J::Str(d)) if d == "Designless Agent"),
+            _ => false,
+        };
+        matches!(js::get(t, "type"), Some(J::Str(k)) if k == "shell")
+            && ours
+            && !matches!(js::get(t, "status"), Some(J::Str(s)) if ENDED.contains(&s.as_str()))
+    })
+}
+
+/// The page edits waiting here, read only once `turn_end` has let the turn
+/// end be looked at.
+async fn page_edits(cwd: Option<String>, data: &J) -> Option<String> {
+    let cwd = cwd?;
+    drain_context(&cwd, &probe::probe_inbox().await, &Me::session(js::get(Some(data), "session_id")))
+}
+
+/// Where a person runs Claude Code, as it names itself to a hook.
+const PEOPLE: [&str; 2] = ["claude-desktop", "cli"];
+
+/// One hold at most: the watcher's ask and the page edits together.
+pub fn hold_text(ask: Option<String>, page: Option<String>) -> Option<String> {
+    let context = match (ask, page) {
+        (Some(a), Some(p)) => format!("{a} {p}"),
+        (Some(c), None) | (None, Some(c)) => c,
+        (None, None) => return None,
+    };
+    Some(emit("Stop", &context))
 }
 
 /// Codex runs this hook too: it reads the plugin's Claude Code hooks file, and
@@ -588,7 +709,7 @@ pub fn own_agent_at_work(input: Option<&J>) -> bool {
 /// turn instead left the line for whatever next woke the session, by when the
 /// edit could be long applied; and the host's continuation flag, which
 /// `drain_check` reads, is what ends the turn it kept going.
-pub fn drain_text(cwd: &str, probe: &Probe, me: &Me) -> Option<String> {
+fn drain_context(cwd: &str, probe: &Probe, me: &Me) -> Option<String> {
     if probe.count() == 0 {
         return None;
     }
@@ -630,7 +751,7 @@ If none remain claimable from here, you are done: the watcher brings the next ed
         probe::documents(&here),
         probe::checkout_path_hint(&here, cwd)
     );
-    Some(emit("Stop", &context))
+    Some(context)
 }
 
 // ── after a Designless tool ─────────────────────────────────────────────────
@@ -725,6 +846,10 @@ pub async fn arm_watch(raw: &str, env: &Env) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drain_text(cwd: &str, probe: &Probe, me: &Me) -> Option<String> {
+        drain_context(cwd, probe, me).map(|context| emit("Stop", &context))
+    }
 
     fn env(home: &str) -> Env {
         Env { home: home.into(), watcher: "/bin/sh '/p/bin/designless' inbox-watch".into() }
@@ -1637,5 +1762,372 @@ mod tests {
         let fresh = Probe { sessions: vec![take_row(Some("codex:9f8e7d6c"), Some(now + 50_000.0), "[]", &others_line(LEAVE, "[]", "60"))], ..Default::default() };
         let out = ctx(&session_start_text("/tmp", Some(&sid), false, None, &fresh, &env(&h), true));
         assert!(out.contains(LEAVE), "{out}");
+    }
+
+    // ── the turn the watcher's line started, at its end ──
+    const DESKTOP: Option<&str> = Some("claude-desktop");
+    fn ended(extra: &str) -> J {
+        js::parse(&format!(r#"{{"session_id":"s-end","cwd":"/tmp","stop_hook_active":false,"background_tasks":[{extra}]}}"#)).unwrap()
+    }
+    /// What Claude Code puts where the prompt would be when a background command finishes.
+    fn notice(id: &str, summary: &str) -> String {
+        format!("<task-notification>\n<task-id>{id}</task-id>\n<tool-use-id>toolu_01{id}</tool-use-id>\n<output-file>/private/tmp/claude-501/-store/s-end/tasks/{id}.output</output-file>\n<status>completed</status>\n<summary>{summary}</summary>\n</task-notification>")
+    }
+    fn ours() -> J {
+        s(&notice("bwbd6v50l", "Background command \"Designless Agent\" completed (exit code 0)"))
+    }
+    fn a_build() -> J {
+        s(&notice("b7c1e9a20", "Background command \"Build the app\" completed (exit code 0)"))
+    }
+    const TYPED: &str = "go with the second option on that board";
+    /// The previous turn ended unheld; the watcher said its line; its notice starts this turn.
+    fn woken(h: &str) -> J {
+        let sid = s("s-end");
+        marker::close_turn(h, &sid);
+        note_watchers_line(h, Some(&sid));
+        assert!(note_prompt_turn(h, Some(&sid), Some(&ours())), "the line's own turn");
+        sid
+    }
+    fn asks(t: &TurnEnd) -> bool {
+        matches!(t, TurnEnd::Check { ask: Some(_), .. })
+    }
+    const WATCHER: &str = r#"{"id":"b1","type":"shell","status":"running","description":"Designless Agent","command":"/bin/sh '/p/bin/designless' inbox-watch --once s-end"}"#;
+
+    #[test]
+    fn a_turn_the_watchers_line_started_that_ends_deaf_is_held_once_with_the_ask_word_for_word() {
+        let h = home("te-deaf");
+        let e = env(&h);
+        woken(&h);
+        let t = turn_end(&ended(""), &e, DESKTOP, js::now_ms());
+        assert_eq!(t, TurnEnd::Check { ask: Some(arm_line("s-end", &e)), cwd: Some("/tmp".into()) });
+        let out = hold_text(Some(arm_line("s-end", &e)), None).unwrap();
+        assert_eq!(ctx(&out), arm_line("s-end", &e), "the existing ask, word for word, nothing added");
+        assert_eq!(js::get(js::get(js::parse(&out).as_ref(), "hookSpecificOutput"), "hookEventName"), Some(&s("Stop")));
+        // Once: the same turn's next end, and a held turn's end, ask for nothing.
+        assert!(!asks(&turn_end(&ended(""), &e, DESKTOP, js::now_ms())));
+        woken(&h);
+        let held = js::parse(r#"{"session_id":"s-end","cwd":"/tmp","stop_hook_active":true,"background_tasks":[]}"#).unwrap();
+        assert_eq!(turn_end(&held, &e, DESKTOP, js::now_ms()), TurnEnd::Silent);
+    }
+
+    #[test]
+    fn a_watcher_started_in_that_turn_at_any_point_means_no_hold() {
+        let now = js::now_ms();
+        // Started and still alive.
+        let h = home("te-alive");
+        let sid = woken(&h);
+        assert!(marker::arm(&h, &sid, now));
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, now)));
+        // Started, then a second edit came: it said its line and exited before the turn's end.
+        // Its notification is on its way, so nothing is live and no hold is right.
+        let h = home("te-relined");
+        let sid = woken(&h);
+        assert!(marker::arm(&h, &sid, now));
+        marker::take_line(&h, &sid);
+        marker::take_wake(&h, &sid); // what a starting watcher does
+        marker::disarm(&h, &sid);
+        marker::note_line(&h, &sid);
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, now)));
+        // Started, and ended without a line: "If it ends without a line, do nothing".
+        let h = home("te-quiet");
+        let sid = woken(&h);
+        marker::take_wake(&h, &sid);
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, now)));
+        // Started as the turn's last call, its process not yet at its marker: the host lists it.
+        let h = home("te-last");
+        woken(&h);
+        assert!(!asks(&turn_end(&ended(WATCHER), &env(&h), DESKTOP, now)));
+        let h = home("te-last-nocmd");
+        woken(&h);
+        let no_command = r#"{"id":"b1","type":"shell","status":"running","description":"Designless Agent"}"#;
+        assert!(!asks(&turn_end(&ended(no_command), &env(&h), DESKTOP, now)));
+    }
+
+    #[test]
+    fn a_watcher_started_before_the_notification_turn_leaves_no_mark() {
+        // The agent started the next watcher on its own before the line's turn began: that watcher
+        // answered the line, so the turn takes nothing, is an ordinary turn, and its end holds nothing.
+        let h = home("te-early");
+        let sid = s("s-end");
+        marker::note_line(&h, &sid);
+        marker::take_line(&h, &sid); // the starting watcher
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(!std::path::Path::new(&marker::wake_path(&h, &sid)).exists());
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+    }
+
+    #[test]
+    fn only_the_turn_the_watchers_line_started_is_marked_and_any_other_turn_clears_it() {
+        let h = home("te-other");
+        let sid = woken(&h);
+        assert!(std::path::Path::new(&marker::wake_path(&h, &sid)).exists());
+        // The person types during the wake turn: a new turn, no longer the line's.
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&s(TYPED))));
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())), "a typed turn is not held");
+        // Another task's notification starts a turn: no line to take, so no mark.
+        woken(&h);
+        marker::close_turn(&h, &sid);
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&a_build())));
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+        // A typed turn opens the ask again, as before; the line's own turn keeps it spent.
+        let h = home("te-ask");
+        let sid = woken(&h);
+        assert!(arm_asked_this_turn(&h, &sid), "the line's turn: the ask stays spent (#227)");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        assert!(!arm_asked_this_turn(&h, &sid), "a typed turn: asked once again");
+    }
+
+    #[test]
+    fn the_turn_end_ask_is_never_made_off_the_hosts_and_runs_a_person_is_at() {
+        let now = js::now_ms();
+        let check = |tag: &str, input: &J, entry: Option<&str>| {
+            let h = home(tag);
+            woken(&h);
+            turn_end(input, &env(&h), entry, now)
+        };
+        for entry in [None, Some(""), Some("  "), Some("sdk-cli"), Some("sdk-ts"), Some("sdk-py")] {
+            assert!(!asks(&check("te-headless", &ended(""), entry)), "{entry:?}: a scripted run ends as it always has");
+        }
+        for entry in [Some("claude-desktop"), Some("cli")] {
+            assert!(asks(&check("te-person", &ended(""), entry)), "{entry:?}");
+        }
+        // Codex: its turn end names the turn and lists no tasks. Silent, and the mark is still taken.
+        let codex = js::parse(r#"{"session_id":"s-end","turn_id":"t1","cwd":"/tmp","stop_hook_active":false}"#).unwrap();
+        let h = home("te-codex");
+        woken(&h);
+        assert_eq!(turn_end(&codex, &env(&h), DESKTOP, now), TurnEnd::Silent);
+        assert!(!std::path::Path::new(&marker::wake_path(&h, &s("s-end"))).exists());
+        // A host that lists no background tasks (Cursor's stop): looked at as today, never asked.
+        let cursor = js::parse(r#"{"session_id":"s-end","cwd":"/tmp","stop_hook_active":false}"#).unwrap();
+        assert_eq!(check("te-cursor", &cursor, DESKTOP), TurnEnd::Check { ask: None, cwd: Some("/tmp".into()) });
+        // A sub-agent's input.
+        let sub = js::parse(r#"{"session_id":"s-end","agent_id":"a1","cwd":"/tmp","stop_hook_active":false,"background_tasks":[]}"#).unwrap();
+        assert!(!asks(&check("te-sub", &sub, DESKTOP)));
+        // This session's own Designless agent at work: silent, as the page-edit hold is.
+        let busy = ended(r#"{"id":"a1","type":"subagent","status":"running","agent_type":"designless:prism-agent"}"#);
+        assert_eq!(check("te-busy", &busy, DESKTOP), TurnEnd::Silent);
+    }
+
+    #[test]
+    fn only_a_live_shell_running_the_one_shot_watcher_counts_as_listening() {
+        let t = |x: &str| js::parse(&format!(r#"{{"background_tasks":[{x}]}}"#)).unwrap();
+        assert!(watcher_task_running(Some(&t(WATCHER))));
+        for (x, why) in [
+            (WATCHER.replace("running", "completed"), "ended"),
+            (WATCHER.replace("running", "killed"), "ended"),
+            (WATCHER.replace(" --once", ""), "a watcher without --once never exits, so it is not this one"),
+            (WATCHER.replace("\"shell\"", "\"monitor\""), "not a shell"),
+            (r#"{"id":"b2","type":"shell","status":"running","description":"Designless Agent","command":"sleep 60"}"#.to_string(), "another command"),
+            (r#"{"id":"b3","type":"shell","status":"running","description":"Build","command":"cargo build"}"#.to_string(), "another command"),
+        ] {
+            assert!(!watcher_task_running(Some(&t(&x))), "{why}: {x}");
+        }
+        assert!(!watcher_task_running(Some(&js::parse("{}").unwrap())));
+        // Another shell that runs is no watcher: the deaf turn is still held.
+        let h = home("te-shell");
+        woken(&h);
+        let other = r#"{"id":"b2","type":"shell","status":"running","description":"Build","command":"cargo build"}"#;
+        assert!(asks(&turn_end(&ended(other), &env(&h), DESKTOP, js::now_ms())));
+    }
+
+    #[test]
+    fn a_page_edit_and_the_ask_together_are_one_hold() {
+        let h = home("te-both");
+        let e = env(&h);
+        let page_text = drain_context("/tmp", &page(1.0, Some(1.0), vec![]), &Me::default()).unwrap();
+        let both = ctx(&hold_text(Some(arm_line("s-end", &e)), Some(page_text.clone())).unwrap());
+        assert_eq!(both, format!("{} {}", arm_line("s-end", &e), page_text));
+        assert_eq!(ctx(&hold_text(None, Some(page_text.clone())).unwrap()), page_text, "the page-edit hold alone, as before");
+        assert_eq!(hold_text(None, None), None);
+        // Today's hold is unchanged when no ask is due.
+        assert_eq!(hold_text(None, Some(page_text.clone())), drain_text("/tmp", &page(1.0, Some(1.0), vec![]), &Me::default()));
+    }
+
+    #[test]
+    fn a_starting_watcher_answers_the_turn_its_line_started() {
+        let src = include_str!("watch.rs");
+        let body = &src[src.find("pub async fn run(").unwrap()..src.find("#[cfg(test)]").unwrap()];
+        let line = body.find("marker::take_line(&env.home, &sid);").expect("takes the line");
+        let wake = body.find("marker::take_wake(&env.home, &sid);").expect("takes the mark");
+        let arm = body.find("marker::arm(").unwrap();
+        assert!(arm < line && line < wake && wake - line < 80, "right after it claims the session and takes the line");
+    }
+
+    /// A turn ends as drain_check ends it: unheld, it is over.
+    fn end_turn(h: &str) -> TurnEnd {
+        let t = turn_end(&ended(""), &env(h), DESKTOP, js::now_ms());
+        if !asks(&t) {
+            close_turn(h, &ended(""));
+        }
+        t
+    }
+    fn marked(h: &str) -> bool {
+        std::path::Path::new(&marker::wake_path(h, &s("s-end"))).exists()
+    }
+
+    #[test]
+    fn a_line_left_by_an_earlier_turn_never_marks_a_turn_another_task_starts() {
+        // The reviewer's case: the line arrives while a typed turn runs, no watcher is started,
+        // two typed turns end, then a build's notice starts a turn.
+        let h = home("te-leftover");
+        let sid = s("s-end");
+        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        note_watchers_line(&h, Some(&sid)); // mid-turn, and no prompt hook for it
+        assert!(!asks(&end_turn(&h)));
+        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        assert!(!asks(&end_turn(&h)));
+        assert!(std::path::Path::new(&marker::line_path(&h, &sid)).exists(), "the line is still on disk");
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&a_build())), "a build's turn is not the line's");
+        assert!(!marked(&h));
+        assert!(!asks(&end_turn(&h)));
+        // What the leftover line does for the existing ask is unchanged: that turn took it.
+        assert!(!std::path::Path::new(&marker::line_path(&h, &sid)).exists());
+    }
+
+    #[test]
+    fn only_the_watchers_own_notice_marks_its_turn() {
+        let sid = s("s-end");
+        let with_line = |tag: &str, prompt: J| {
+            let h = home(tag);
+            note_watchers_line(&h, Some(&sid));
+            (note_prompt_turn(&h, Some(&sid), Some(&prompt)), h)
+        };
+        assert!(with_line("te-n-ours", ours()).0);
+        assert!(!with_line("te-n-build", a_build()).0, "another task's notice, with a line on disk");
+        let failed = s(&notice("bq1", "Background command \"Designless Agent\" failed with exit code 1"));
+        assert!(!with_line("te-n-failed", failed).0, "a watcher that failed said no line");
+        let renamed = s(&notice("bq2", "Background command \"watch the canvas\" completed (exit code 0)"));
+        assert!(!with_line("te-n-renamed", renamed).0, "a watcher not started as asked cannot be told apart");
+        // Two tasks finishing together, ours among them, either order: the line's turn.
+        let both = s(&format!("{}\n{}", notice("b1", "Background command \"Build the app\" completed (exit code 0)"), notice("b2", "Background command \"Designless Agent\" completed (exit code 0)")));
+        assert!(with_line("te-n-both", both).0);
+        let both = s(&format!("{}\n{}", notice("b2", "Background command \"Designless Agent\" completed (exit code 0)"), notice("b1", "Background command \"Build the app\" completed (exit code 0)")));
+        assert!(with_line("te-n-both2", both).0);
+        // A typed message that quotes the notice is the person's turn.
+        let quoted = s(&format!("why did this stop?\n{}", notice("b3", "Background command \"Designless Agent\" completed (exit code 0)")));
+        let (m, h) = with_line("te-n-quoted", quoted);
+        assert!(!m && std::path::Path::new(&marker::line_path(&h, &sid)).exists(), "and it leaves the line, as before");
+        // The summary must sit in the same notice as the completed status.
+        let split = s(&format!("{}\n<task-notification>\n<summary>Background command \"Designless Agent\" completed (exit code 0)</summary>\n</task-notification>", notice("b4", "x").replace("<status>completed</status>", "<status>failed</status>")));
+        assert!(!with_line("te-n-split", split).0);
+        // No session: nothing marked.
+        let h = home("te-n-nosid");
+        assert!(!note_prompt_turn(&h, None, Some(&ours())));
+    }
+
+    #[test]
+    fn a_notice_inside_a_running_turn_never_marks_it_whether_or_not_the_host_runs_the_prompt_hook_then() {
+        // Reading 1: no prompt hook mid-turn. The line waits on disk, the turn ends unmarked.
+        let h = home("te-mid-a");
+        let sid = s("s-end");
+        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        note_watchers_line(&h, Some(&sid));
+        assert!(!marked(&h));
+        assert!(!asks(&end_turn(&h)));
+        // Reading 2: the hook runs for the notice inside the typed turn. A turn is under way: no mark.
+        let h = home("te-mid-b");
+        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        note_watchers_line(&h, Some(&sid));
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(!marked(&h));
+        assert!(!asks(&end_turn(&h)));
+        // Reading 2 inside the line's own turn: a second line arrives after a restart, and the
+        // mark already cleared by that restart stays cleared.
+        let h = home("te-mid-c");
+        let sid = woken(&h);
+        marker::take_wake(&h, &sid); // a watcher starts
+        note_watchers_line(&h, Some(&sid)); // says its line and exits, still in the turn
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(!asks(&end_turn(&h)));
+        // Reading 2, a typed message queued inside the line's turn: the turn is shared, no hold.
+        let h = home("te-mid-d");
+        woken(&h);
+        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        assert!(!asks(&end_turn(&h)));
+        // After an unheld end, the next notice of ours starts the line's turn again.
+        note_watchers_line(&h, Some(&sid));
+        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours())));
+    }
+
+    #[test]
+    fn a_turn_that_never_ended_and_a_held_turn_keep_the_next_prompt_from_marking() {
+        let sid = s("s-end");
+        // Interrupted: no turn end came. The next notice of ours finds a turn under way and
+        // marks nothing (no hold, the safe side); once a turn ends, marking resumes.
+        let h = home("te-interrupted");
+        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        note_watchers_line(&h, Some(&sid));
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(!asks(&end_turn(&h)));
+        note_watchers_line(&h, Some(&sid));
+        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        // A held turn goes on: a notice inside its continuation does not mark it, and its
+        // second end, held already, closes it.
+        let h = home("te-held");
+        woken(&h);
+        assert!(asks(&end_turn(&h)));
+        assert!(std::path::Path::new(&marker::turn_path(&h, &sid)).exists(), "the held turn is still under way");
+        note_watchers_line(&h, Some(&sid));
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        let again = js::parse(r#"{"session_id":"s-end","cwd":"/tmp","stop_hook_active":true,"background_tasks":[]}"#).unwrap();
+        assert_eq!(turn_end(&again, &env(&h), DESKTOP, js::now_ms()), TurnEnd::Silent);
+        close_turn(&h, &again);
+        assert!(!std::path::Path::new(&marker::turn_path(&h, &sid)).exists());
+    }
+
+    #[test]
+    fn only_the_desktop_app_and_the_terminal_count_as_a_person() {
+        for (entry, person) in [
+            (Some("claude-desktop"), true),
+            (Some("cli"), true),
+            (Some("mcp"), false),
+            (Some("claude-code-github-action"), false),
+            (Some("claude-vscode"), false),
+            (Some("sdk-cli"), false),
+            (Some("CLI"), false),
+            (Some(" cli"), false),
+            (None, false),
+        ] {
+            let h = home("te-entry");
+            woken(&h);
+            assert_eq!(asks(&turn_end(&ended(""), &env(&h), entry, js::now_ms())), person, "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn the_folder_note_fence_reads_all_of_the_production_code() {
+        let src = include_str!("events.rs");
+        let fence = src.find("#[cfg(test)]").unwrap();
+        assert!(src[..fence].contains("pub fn hold_text(") && src[..fence].contains("fn drain_context("), "nothing below the first test marker is production code");
+        assert!(src[fence..].starts_with("#[cfg(test)]\nmod tests {"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_end_closes_the_turn_unless_it_holds_it() {
+        // No folder in the input, so the page-edit read never runs: only the watch files decide.
+        let end = |active: bool| format!(r#"{{"session_id":"s-end","stop_hook_active":{active},"background_tasks":[]}}"#);
+        let h = home("te-close");
+        let e = env(&h);
+        let sid = woken(&h);
+        let open = || std::path::Path::new(&marker::turn_path(&h, &sid)).exists();
+        let held = drain_check_as(&end(false), &e, DESKTOP).await.expect("held");
+        assert_eq!(ctx(&held), arm_line("s-end", &e));
+        assert!(open(), "a held turn goes on");
+        note_watchers_line(&h, Some(&sid));
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())), "a notice inside the held turn's continuation");
+        assert_eq!(drain_check_as(&end(true), &e, DESKTOP).await, None);
+        assert!(!open(), "its second end closes it");
+        // An unheld end closes the turn, so the next notice of ours starts the line's turn.
+        note_watchers_line(&h, Some(&sid));
+        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        let quiet = format!(r#"{{"session_id":"s-end","stop_hook_active":false,"background_tasks":[{WATCHER}]}}"#);
+        assert_eq!(drain_check_as(&quiet, &e, DESKTOP).await, None, "a watcher is on its way");
+        assert!(!open());
+        note_watchers_line(&h, Some(&sid));
+        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        // A scripted run ends as it always has, and its turn is closed too.
+        assert_eq!(drain_check_as(&end(false), &e, Some("sdk-cli")).await, None);
+        assert!(!open());
     }
 }
