@@ -1302,6 +1302,43 @@ mod tests {
     }
 
     #[test]
+    fn under_cursor_the_watcher_is_asked_for_where_it_was_before() {
+        // Cursor runs a plugin's hooks in the plugin's folder and gives them no
+        // `cwd`, only its workspace roots. The hooks read their folder as they
+        // always have, so the ask fires in the same folder and turn as before,
+        // whatever roots the host names.
+        let h = home("mh-cursor");
+        let project = home("mh-cursor-project");
+        let here = js::process_cwd().expect("the hook's own folder");
+        let roots = J::Arr(vec![s(&project)]);
+        let after_mcp = js::stringify(&js::obj(vec![
+            ("conversation_id", s("c0nv")),
+            ("generation_id", s("g3n")),
+            ("hook_event_name", s("afterMCPExecution")),
+            ("workspace_roots", roots.clone()),
+            ("tool_name", s("less_canvas_compose")),
+            ("tool_input", s(r#"{"catalogue_item":"hot-take-acid"}"#)),
+            ("result_json", s(r#"{"content":[{"type":"text","text":"Composed."}]}"#)),
+            ("duration", J::Num(1200.0)),
+        ]));
+        let start = js::stringify(&js::obj(vec![
+            ("session_id", s(SID)),
+            ("is_background_agent", J::Bool(false)),
+            ("hook_event_name", s("sessionStart")),
+            ("workspace_roots", roots),
+        ]));
+        let (cwd, sid) = session_start_input(&start);
+        assert_eq!(cwd, None, "Cursor gives no cwd");
+        assert_eq!(sid, Some(s(SID)));
+        assert!(!start_in(&h, &here, sid.as_ref(), &Probe::default(), true).contains("inbox-watch"), "nothing made yet");
+        made_hook(&h, &after_mcp);
+        let out = start_in(&h, &here, sid.as_ref(), &Probe::default(), true);
+        assert!(out.starts_with(REGISTER) && out.contains(&format!("inbox-watch --once {SID}.")), "{out}");
+        assert!(!start_in(&h, &project, sid.as_ref(), &Probe::default(), true).contains("inbox-watch"), "the roots do not move the ask");
+        assert!(!std::path::Path::new(&format!("{project}/.designless")).exists(), "nothing is written in the person's folder");
+    }
+
+    #[test]
     fn the_ask_lapses_after_two_weeks() {
         let (h, cwd) = (home("mh-d"), home("mh-d-work"));
         note_made_here(&h, &cwd, js::now_ms() - 13.0 * 86_400_000.0).unwrap();
