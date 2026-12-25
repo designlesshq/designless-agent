@@ -491,20 +491,60 @@ fn the_watchers_own_notice(prompt: Option<&J>) -> bool {
         && p.split("<task-notification>").skip(1).any(|n| n.split("</task-notification>").next().is_some_and(|n| n.contains(WATCHERS_NOTICE)))
 }
 
-/// Did the watcher's own notice open the turn `turn`? Read from the
-/// session's record: the first prompt there that carries the turn's id. A
-/// record that cannot be read, or names no such prompt, says no.
+/// Did the watcher's own notice open the turn `turn`? Read from the end of
+/// the session's record: the first prompt there that carries the turn's id.
+/// Only the record's last `RECORD_WINDOW` bytes are read, so a turn end costs
+/// the same however long the chat is. A record that cannot be read, a turn
+/// that began before the window, or no such prompt, says no.
 fn opened_by_the_watcher(record: Option<&J>, turn: &str) -> bool {
+    opened_by_the_watcher_within(record, turn, RECORD_WINDOW)
+}
+
+/// Enough for every turn measured in real chats, many times over.
+const RECORD_WINDOW: u64 = 16 * 1024 * 1024;
+
+fn opened_by_the_watcher_within(record: Option<&J>, turn: &str, window: u64) -> bool {
     let Some(path) = js::nonempty_str(record) else { return false };
-    let Ok(text) = std::fs::read_to_string(path) else { return false };
-    let quoted = format!("\"{turn}\"");
-    let opening = text
-        .lines()
-        .filter(|l| l.contains(&quoted))
-        .filter_map(js::parse)
-        .filter(|r| js::get(Some(r), "type") == Some(&J::Str("user".into())) && js::nonempty_str(js::get(Some(r), "promptId")) == Some(turn))
-        .find_map(|r| prompt_text(js::get(js::get(Some(&r), "message"), "content")));
-    opening.is_some_and(|p| the_watchers_own_notice(Some(&J::Str(p))))
+    let Some((tail, whole)) = record_tail(path, window) else { return false };
+    let mut earlier_turn = whole;
+    for line in tail.split(|b| *b == b'\n') {
+        // A line that is not whole text or JSON is passed over, not the read.
+        let Some(r) = std::str::from_utf8(line).ok().and_then(js::parse) else { continue };
+        let Some(id) = js::nonempty_str(js::get(Some(&r), "promptId")) else { continue };
+        if id != turn {
+            earlier_turn = true;
+            continue;
+        }
+        // The turn's start must lie inside what was read.
+        if !earlier_turn {
+            return false;
+        }
+        if js::get(Some(&r), "type") != Some(&J::Str("user".into())) {
+            continue;
+        }
+        if let Some(p) = prompt_text(js::get(js::get(Some(&r), "message"), "content")) {
+            return the_watchers_own_notice(Some(&J::Str(p)));
+        }
+    }
+    false
+}
+
+/// The record's last `window` bytes, from its first whole line, and whether
+/// that is the whole record. Never reads more than `window` bytes.
+fn record_tail(path: &str, window: u64) -> Option<(Vec<u8>, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(window);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    f.take(window).read_to_end(&mut tail).ok()?;
+    if start == 0 {
+        return Some((tail, true));
+    }
+    // Cut at the first whole line inside the window.
+    let cut = tail.iter().position(|b| *b == b'\n')? + 1;
+    Some((tail.split_off(cut), false))
 }
 
 /// The words of a prompt as the record keeps them: a string, or text parts.
@@ -2342,5 +2382,56 @@ mod tests {
         woken(&h);
         write_record(&[record_prompt(TURN, &s(&notice("bf1", "Background command \"Designless Agent\" failed with exit code 144")))]);
         assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+    }
+
+    #[test]
+    fn the_record_is_read_only_at_its_end_and_never_more_than_the_window() {
+        let dir = home("tm-window");
+        let path = js::join(&[&dir, "record.jsonl"]);
+        let pad_in = |turn: &str, n: usize| format!("{{\"type\":\"assistant\",\"promptId\":\"{turn}\",\"pad\":\"{}\"}}", "x".repeat(n));
+        let pad = |n: usize| pad_in(OTHER_TURN, n);
+        let rec = s(&path);
+        // Larger than the window, the notice's turn at the end: found.
+        let body = [pad(3000), pad(3000), record_prompt(TURN, &ours())].join("\n") + "\n";
+        std::fs::write(&path, &body).unwrap();
+        assert!(body.len() > 4096);
+        assert!(opened_by_the_watcher_within(Some(&rec), TURN, 4096));
+        // Never more than the window is read.
+        let (tail, whole) = record_tail(&path, 4096).unwrap();
+        assert!(tail.len() <= 4096 && !whole);
+        let big = js::join(&[&dir, "big.jsonl"]);
+        std::fs::write(&big, vec![b'a'; 3 * 1024 * 1024]).unwrap();
+        assert!(record_tail(&big, 1024).is_none(), "no whole line in the window: nothing to read");
+        std::fs::write(&big, b"a\n".repeat(1024 * 1024)).unwrap();
+        assert!(record_tail(&big, 1024).is_some_and(|(t, _)| t.len() <= 1024));
+        const { assert!(RECORD_WINDOW <= 16 * 1024 * 1024, "the turn end's read stays bounded") };
+        let src = include_str!("events.rs");
+        let body_src = &src[src.find("fn opened_by_the_watcher_within(").unwrap()..src.find("/// The words of a prompt as the record keeps them").unwrap()];
+        assert!(!body_src.contains("read_to_string") && !body_src.contains("fs::read("), "no whole-record read");
+        // The turn began before the window: quiet, even though a later line of it is our notice.
+        let body = [pad(3000), record_prompt(TURN, &s(TYPED)), pad_in(TURN, 5000), record_prompt(TURN, &ours())].join("\n") + "\n";
+        std::fs::write(&path, &body).unwrap();
+        assert!(!opened_by_the_watcher_within(Some(&rec), TURN, 4096));
+        // The window starts mid-letter: the broken first line is cut away, the rest is read.
+        let wide = format!("{{\"type\":\"assistant\",\"promptId\":\"{OTHER_TURN}\",\"pad\":\"{}\"}}", "é".repeat(3000));
+        let body = [wide, record_prompt(TURN, &ours())].join("\n") + "\n";
+        std::fs::write(&path, &body).unwrap();
+        let n = record_prompt(TURN, &ours()).len() as u64 + 1;
+        for extra in [101, 102, 103] {
+            let (tail, _) = record_tail(&path, n + extra).unwrap();
+            assert_eq!(tail, (record_prompt(TURN, &ours()) + "\n").into_bytes());
+        }
+        // One bad byte in an earlier line, and a last line cut mid-letter: each passed over alone.
+        let mut bad = pad(10).into_bytes();
+        bad[30] = 0xff;
+        let mut bytes = (pad(10) + "\n" + &pad(10) + "\n").into_bytes();
+        bytes.extend(bad);
+        bytes.push(b'\n');
+        bytes.extend((record_prompt(TURN, &ours()) + "\n").into_bytes());
+        bytes.extend("{\"type\":\"user\",\"promptId\":\"x\",\"t\":\"é".as_bytes());
+        bytes.pop();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(opened_by_the_watcher_within(Some(&rec), TURN, RECORD_WINDOW));
+        assert!(opened_by_the_watcher_within(Some(&rec), TURN, bytes.len() as u64 - 10), "the window starts inside the first line");
     }
 }
