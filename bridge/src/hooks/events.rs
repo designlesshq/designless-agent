@@ -447,7 +447,7 @@ pub async fn canvas_wake(raw: &str, env: &Env) -> Option<String> {
     // watcher, so the ask stays spent; any other such turn opens it again, as
     // a watcher that ended without a line asked for nothing.
     let notified = started_by_a_task(js::get(Some(&input), "prompt"));
-    note_prompt_turn(&env.home, sid.as_ref(), js::get(Some(&input), "prompt"));
+    note_prompt_turn(&env.home, sid.as_ref(), js::get(Some(&input), "prompt"), js::get(Some(&input), "prompt_id"));
     let probe = probe::probe_inbox().await;
     if notified {
         return notified_text(&cwd, sid.as_ref(), &probe, env);
@@ -460,16 +460,17 @@ pub async fn canvas_wake(raw: &str, env: &Env) -> Option<String> {
 /// the ask stays spent, as before); any other turn opens the ask again. Only a
 /// turn the watcher's own notice starts, with its line waiting and no turn
 /// already under way, is marked, so its end can tell whether a watcher was
-/// started in it; every other prompt clears the mark. True when marked.
-pub fn note_prompt_turn(home: &str, sid: Option<&J>, prompt: Option<&J>) -> bool {
+/// started in it; every other prompt clears the mark. The mark names the
+/// host's id for the turn; a host that sends none gets no mark. True when
+/// marked.
+pub fn note_prompt_turn(home: &str, sid: Option<&J>, prompt: Option<&J>, turn: Option<&J>) -> bool {
     let took = started_by_a_task(prompt) && took_watchers_line(home, sid);
     let mut marked = false;
     if let Some(sid) = sid.filter(|s| js::truthy(Some(s))) {
         let under_way = marker::open_turn(home, sid);
-        marked = took && !under_way && the_watchers_own_notice(prompt);
-        if marked {
-            marker::note_wake(home, sid);
-        } else {
+        let turn = js::nonempty_str(turn);
+        marked = took && !under_way && the_watchers_own_notice(prompt) && turn.is_some_and(|t| marker::note_wake(home, sid, t));
+        if !marked {
             marker::take_wake(home, sid);
         }
     }
@@ -488,6 +489,82 @@ fn the_watchers_own_notice(prompt: Option<&J>) -> bool {
     let Some(J::Str(p)) = prompt else { return false };
     started_by_a_task(prompt)
         && p.split("<task-notification>").skip(1).any(|n| n.split("</task-notification>").next().is_some_and(|n| n.contains(WATCHERS_NOTICE)))
+}
+
+/// Did the watcher's own notice open the turn `turn`? Read from the end of
+/// the session's record: the first prompt there that carries the turn's id.
+/// Only the record's last `RECORD_WINDOW` bytes are read, so a turn end costs
+/// the same however long the chat is. A record that cannot be read, a turn
+/// that began before the window, or no such prompt, says no.
+fn opened_by_the_watcher(record: Option<&J>, turn: &str) -> bool {
+    opened_by_the_watcher_within(record, turn, RECORD_WINDOW)
+}
+
+/// Enough for every turn measured in real chats, many times over.
+const RECORD_WINDOW: u64 = 16 * 1024 * 1024;
+
+fn opened_by_the_watcher_within(record: Option<&J>, turn: &str, window: u64) -> bool {
+    let Some(path) = js::nonempty_str(record) else { return false };
+    let Some((tail, whole)) = record_tail(path, window) else { return false };
+    let mut earlier_turn = whole;
+    for line in tail.split(|b| *b == b'\n') {
+        // A line that is not whole text or JSON is passed over, not the read.
+        let Some(r) = std::str::from_utf8(line).ok().and_then(js::parse) else { continue };
+        let Some(id) = js::nonempty_str(js::get(Some(&r), "promptId")) else { continue };
+        if id != turn {
+            earlier_turn = true;
+            continue;
+        }
+        // The turn's start must lie inside what was read.
+        if !earlier_turn {
+            return false;
+        }
+        if js::get(Some(&r), "type") != Some(&J::Str("user".into())) {
+            continue;
+        }
+        if let Some(p) = prompt_text(js::get(js::get(Some(&r), "message"), "content")) {
+            return the_watchers_own_notice(Some(&J::Str(p)));
+        }
+    }
+    false
+}
+
+/// The record's last `window` bytes, from its first whole line, and whether
+/// that is the whole record. Never reads more than `window` bytes.
+fn record_tail(path: &str, window: u64) -> Option<(Vec<u8>, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(window);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    f.take(window).read_to_end(&mut tail).ok()?;
+    if start == 0 {
+        return Some((tail, true));
+    }
+    // Cut at the first whole line inside the window.
+    let cut = tail.iter().position(|b| *b == b'\n')? + 1;
+    Some((tail.split_off(cut), false))
+}
+
+/// The words of a prompt as the record keeps them: a string, or text parts.
+/// A tool's result is not a prompt.
+fn prompt_text(content: Option<&J>) -> Option<String> {
+    match content? {
+        J::Str(p) => Some(p.clone()),
+        J::Arr(parts) => {
+            if parts.iter().any(|p| js::get(Some(p), "type") == Some(&J::Str("tool_result".into()))) {
+                return None;
+            }
+            let text: String = parts
+                .iter()
+                .filter(|p| js::get(Some(p), "type") == Some(&J::Str("text".into())))
+                .filter_map(|p| js::nonempty_str(js::get(Some(p), "text")))
+                .collect();
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
 }
 
 /// A background command that finishes starts a turn with its notification
@@ -599,8 +676,16 @@ pub fn turn_end(data: &J, env: &Env, entrypoint: Option<&str>, now: f64) -> Turn
         return TurnEnd::Silent; // already continuing - never loop
     }
     let sid = js::get(input, "session_id").filter(|s| js::truthy(Some(s)));
-    // Taken at every turn end, so the ask is made at most once a turn.
-    let woke = sid.is_some_and(|s| marker::take_wake(&env.home, s));
+    // Taken at every turn end, so the ask is made at most once a turn. It
+    // counts only for the turn it names, and only when that turn's own record
+    // shows the watcher's notice opened it: a prompt that arrives inside
+    // another turn carries that turn's id, and a turn can begin without the
+    // prompt hook seeing it. A turn end that names no turn, or another one,
+    // asks for nothing.
+    let marked = sid.and_then(|s| marker::take_wake_turn(&env.home, s));
+    let woke = marked.is_some_and(|t| {
+        js::nonempty_str(js::get(input, "prompt_id")) == Some(t.as_str()) && opened_by_the_watcher(js::get(input, "transcript_path"), &t)
+    });
     // The work is already in this session's own Designless agent's hands: a
     // hold would set the session racing it for the same edit.
     if own_agent_at_work(input) || codex_turn_end(input) {
@@ -1767,7 +1852,37 @@ mod tests {
     // ── the turn the watcher's line started, at its end ──
     const DESKTOP: Option<&str> = Some("claude-desktop");
     fn ended(extra: &str) -> J {
-        js::parse(&format!(r#"{{"session_id":"s-end","cwd":"/tmp","stop_hook_active":false,"background_tasks":[{extra}]}}"#)).unwrap()
+        let record = js::to_string(Some(&s(&record_path())));
+        js::parse(&format!(
+            r#"{{"session_id":"s-end","prompt_id":"{TURN}","transcript_path":{record:?},"cwd":"/tmp","stop_hook_active":false,"background_tasks":[{extra}]}}"#
+        ))
+        .unwrap()
+    }
+    /// The host's id for the turn under test, at its prompt and at its end.
+    const TURN: &str = "6c21bcfb-0a4e-4f0b-9d3e-5b8a7c2e1f40";
+    /// The session's record for the test running on this thread.
+    fn record_path() -> String {
+        let me = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
+        js::join(&[&std::env::temp_dir().to_string_lossy(), &format!("designless-record-{}-{me}.jsonl", std::process::id())])
+    }
+    /// One record line: a prompt the host opened turn `turn` with.
+    fn record_prompt(turn: &str, prompt: &J) -> String {
+        let row = J::Obj(vec![
+            ("type".into(), s("user")),
+            ("promptId".into(), s(turn)),
+            ("message".into(), J::Obj(vec![("role".into(), s("user")), ("content".into(), prompt.clone())])),
+        ]);
+        js::stringify(&row)
+    }
+    fn write_record(lines: &[String]) {
+        std::fs::write(record_path(), lines.join("\n") + "\n").unwrap();
+    }
+    /// A prompt that opens a new turn, as the host sends it and records it.
+    fn prompt_turn(h: &str, sid: Option<&J>, prompt: Option<&J>) -> bool {
+        if let Some(p) = prompt {
+            write_record(&[record_prompt(TURN, p)]);
+        }
+        note_prompt_turn(h, sid, prompt, Some(&s(TURN)))
     }
     /// What Claude Code puts where the prompt would be when a background command finishes.
     fn notice(id: &str, summary: &str) -> String {
@@ -1785,7 +1900,7 @@ mod tests {
         let sid = s("s-end");
         marker::close_turn(h, &sid);
         note_watchers_line(h, Some(&sid));
-        assert!(note_prompt_turn(h, Some(&sid), Some(&ours())), "the line's own turn");
+        assert!(prompt_turn(h, Some(&sid), Some(&ours())), "the line's own turn");
         sid
     }
     fn asks(t: &TurnEnd) -> bool {
@@ -1851,7 +1966,7 @@ mod tests {
         let sid = s("s-end");
         marker::note_line(&h, &sid);
         marker::take_line(&h, &sid); // the starting watcher
-        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(!prompt_turn(&h, Some(&sid), Some(&ours())));
         assert!(!std::path::Path::new(&marker::wake_path(&h, &sid)).exists());
         assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
     }
@@ -1862,19 +1977,19 @@ mod tests {
         let sid = woken(&h);
         assert!(std::path::Path::new(&marker::wake_path(&h, &sid)).exists());
         // The person types during the wake turn: a new turn, no longer the line's.
-        assert!(!note_prompt_turn(&h, Some(&sid), Some(&s(TYPED))));
+        assert!(!prompt_turn(&h, Some(&sid), Some(&s(TYPED))));
         assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())), "a typed turn is not held");
         // Another task's notification starts a turn: no line to take, so no mark.
         woken(&h);
         marker::close_turn(&h, &sid);
-        assert!(!note_prompt_turn(&h, Some(&sid), Some(&a_build())));
+        assert!(!prompt_turn(&h, Some(&sid), Some(&a_build())));
         assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
         // A typed turn opens the ask again, as before; the line's own turn keeps it spent.
         let h = home("te-ask");
         let sid = woken(&h);
         assert!(arm_asked_this_turn(&h, &sid), "the line's turn: the ask stays spent (#227)");
         std::thread::sleep(std::time::Duration::from_millis(3));
-        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
         assert!(!arm_asked_this_turn(&h, &sid), "a typed turn: asked once again");
     }
 
@@ -1972,13 +2087,13 @@ mod tests {
         // two typed turns end, then a build's notice starts a turn.
         let h = home("te-leftover");
         let sid = s("s-end");
-        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
         note_watchers_line(&h, Some(&sid)); // mid-turn, and no prompt hook for it
         assert!(!asks(&end_turn(&h)));
-        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
         assert!(!asks(&end_turn(&h)));
         assert!(std::path::Path::new(&marker::line_path(&h, &sid)).exists(), "the line is still on disk");
-        assert!(!note_prompt_turn(&h, Some(&sid), Some(&a_build())), "a build's turn is not the line's");
+        assert!(!prompt_turn(&h, Some(&sid), Some(&a_build())), "a build's turn is not the line's");
         assert!(!marked(&h));
         assert!(!asks(&end_turn(&h)));
         // What the leftover line does for the existing ask is unchanged: that turn took it.
@@ -1991,7 +2106,7 @@ mod tests {
         let with_line = |tag: &str, prompt: J| {
             let h = home(tag);
             note_watchers_line(&h, Some(&sid));
-            (note_prompt_turn(&h, Some(&sid), Some(&prompt)), h)
+            (prompt_turn(&h, Some(&sid), Some(&prompt)), h)
         };
         assert!(with_line("te-n-ours", ours()).0);
         assert!(!with_line("te-n-build", a_build()).0, "another task's notice, with a line on disk");
@@ -2013,7 +2128,7 @@ mod tests {
         assert!(!with_line("te-n-split", split).0);
         // No session: nothing marked.
         let h = home("te-n-nosid");
-        assert!(!note_prompt_turn(&h, None, Some(&ours())));
+        assert!(!prompt_turn(&h, None, Some(&ours())));
     }
 
     #[test]
@@ -2021,15 +2136,15 @@ mod tests {
         // Reading 1: no prompt hook mid-turn. The line waits on disk, the turn ends unmarked.
         let h = home("te-mid-a");
         let sid = s("s-end");
-        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
         note_watchers_line(&h, Some(&sid));
         assert!(!marked(&h));
         assert!(!asks(&end_turn(&h)));
         // Reading 2: the hook runs for the notice inside the typed turn. A turn is under way: no mark.
         let h = home("te-mid-b");
-        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
         note_watchers_line(&h, Some(&sid));
-        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(!prompt_turn(&h, Some(&sid), Some(&ours())));
         assert!(!marked(&h));
         assert!(!asks(&end_turn(&h)));
         // Reading 2 inside the line's own turn: a second line arrives after a restart, and the
@@ -2038,16 +2153,16 @@ mod tests {
         let sid = woken(&h);
         marker::take_wake(&h, &sid); // a watcher starts
         note_watchers_line(&h, Some(&sid)); // says its line and exits, still in the turn
-        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(!prompt_turn(&h, Some(&sid), Some(&ours())));
         assert!(!asks(&end_turn(&h)));
         // Reading 2, a typed message queued inside the line's turn: the turn is shared, no hold.
         let h = home("te-mid-d");
         woken(&h);
-        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
         assert!(!asks(&end_turn(&h)));
         // After an unheld end, the next notice of ours starts the line's turn again.
         note_watchers_line(&h, Some(&sid));
-        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(prompt_turn(&h, Some(&sid), Some(&ours())));
     }
 
     #[test]
@@ -2056,12 +2171,12 @@ mod tests {
         // Interrupted: no turn end came. The next notice of ours finds a turn under way and
         // marks nothing (no hold, the safe side); once a turn ends, marking resumes.
         let h = home("te-interrupted");
-        note_prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
+        prompt_turn(&h, Some(&sid), Some(&s(TYPED)));
         note_watchers_line(&h, Some(&sid));
-        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(!prompt_turn(&h, Some(&sid), Some(&ours())));
         assert!(!asks(&end_turn(&h)));
         note_watchers_line(&h, Some(&sid));
-        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(prompt_turn(&h, Some(&sid), Some(&ours())));
         // A held turn goes on: a notice inside its continuation does not mark it, and its
         // second end, held already, closes it.
         let h = home("te-held");
@@ -2069,7 +2184,7 @@ mod tests {
         assert!(asks(&end_turn(&h)));
         assert!(std::path::Path::new(&marker::turn_path(&h, &sid)).exists(), "the held turn is still under way");
         note_watchers_line(&h, Some(&sid));
-        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(!prompt_turn(&h, Some(&sid), Some(&ours())));
         let again = js::parse(r#"{"session_id":"s-end","cwd":"/tmp","stop_hook_active":true,"background_tasks":[]}"#).unwrap();
         assert_eq!(turn_end(&again, &env(&h), DESKTOP, js::now_ms()), TurnEnd::Silent);
         close_turn(&h, &again);
@@ -2106,7 +2221,8 @@ mod tests {
     #[tokio::test]
     async fn a_turn_end_closes_the_turn_unless_it_holds_it() {
         // No folder in the input, so the page-edit read never runs: only the watch files decide.
-        let end = |active: bool| format!(r#"{{"session_id":"s-end","stop_hook_active":{active},"background_tasks":[]}}"#);
+        let record = record_path();
+        let end = |active: bool| format!(r#"{{"session_id":"s-end","prompt_id":"{TURN}","transcript_path":{record:?},"stop_hook_active":{active},"background_tasks":[]}}"#);
         let h = home("te-close");
         let e = env(&h);
         let sid = woken(&h);
@@ -2115,19 +2231,207 @@ mod tests {
         assert_eq!(ctx(&held), arm_line("s-end", &e));
         assert!(open(), "a held turn goes on");
         note_watchers_line(&h, Some(&sid));
-        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours())), "a notice inside the held turn's continuation");
+        assert!(!prompt_turn(&h, Some(&sid), Some(&ours())), "a notice inside the held turn's continuation");
         assert_eq!(drain_check_as(&end(true), &e, DESKTOP).await, None);
         assert!(!open(), "its second end closes it");
         // An unheld end closes the turn, so the next notice of ours starts the line's turn.
         note_watchers_line(&h, Some(&sid));
-        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours())));
-        let quiet = format!(r#"{{"session_id":"s-end","stop_hook_active":false,"background_tasks":[{WATCHER}]}}"#);
+        assert!(prompt_turn(&h, Some(&sid), Some(&ours())));
+        let quiet = format!(r#"{{"session_id":"s-end","prompt_id":"{TURN}","transcript_path":{record:?},"stop_hook_active":false,"background_tasks":[{WATCHER}]}}"#);
         assert_eq!(drain_check_as(&quiet, &e, DESKTOP).await, None, "a watcher is on its way");
         assert!(!open());
         note_watchers_line(&h, Some(&sid));
-        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours())));
+        assert!(prompt_turn(&h, Some(&sid), Some(&ours())));
         // A scripted run ends as it always has, and its turn is closed too.
         assert_eq!(drain_check_as(&end(false), &e, Some("sdk-cli")).await, None);
         assert!(!open());
+    }
+
+    // ── a turn end counts the mark only for the turn the watcher's notice opened ──
+    const OTHER_TURN: &str = "9e0f3b2a-7d61-4c5e-8a19-2b4c6d8e0f13";
+    fn ended_as(turn: Option<&str>, record: Option<&str>) -> J {
+        let mut o = vec![("session_id".to_string(), s("s-end")), ("cwd".to_string(), s("/tmp")), ("stop_hook_active".to_string(), J::Bool(false)), ("background_tasks".to_string(), J::Arr(vec![]))];
+        if let Some(t) = turn {
+            o.push(("prompt_id".into(), s(t)));
+        }
+        if let Some(r) = record {
+            o.push(("transcript_path".into(), s(r)));
+        }
+        J::Obj(o)
+    }
+
+    #[test]
+    fn a_turn_end_whose_turn_no_prompt_was_seen_for_asks_nothing() {
+        // The line's own turn was marked, but the turn now ending is another one, begun without
+        // the prompt hook: its end names another turn, so the mark counts for nothing, and is spent.
+        let h = home("tm-unseen");
+        woken(&h);
+        write_record(&[record_prompt(TURN, &ours()), record_prompt(OTHER_TURN, &s(TYPED))]);
+        let record = record_path();
+        assert!(!asks(&turn_end(&ended_as(Some(OTHER_TURN), Some(&record)), &env(&h), DESKTOP, js::now_ms())));
+        assert!(!std::path::Path::new(&marker::wake_path(&h, &s("s-end"))).exists(), "the mark is spent");
+        // The line's own turn, ending, still asks: the record shows the notice opened it.
+        let h = home("tm-seen");
+        woken(&h);
+        assert!(asks(&turn_end(&ended_as(Some(TURN), Some(&record)), &env(&h), DESKTOP, js::now_ms())));
+    }
+
+    #[test]
+    fn our_notice_inside_a_turn_the_prompt_hook_never_saw_begin_asks_nothing() {
+        // A typed turn began without the prompt hook, so nothing says a turn is under way. Our
+        // notice arrives inside it and the hook runs, carrying the running turn's id: it marks.
+        // The turn's record shows the typed prompt opened it, so its end asks nothing.
+        let h = home("tm-inside");
+        let sid = s("s-end");
+        marker::close_turn(&h, &sid);
+        write_record(&[record_prompt(TURN, &s(TYPED))]);
+        note_watchers_line(&h, Some(&sid));
+        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours()), Some(&s(TURN))), "the prompt hook cannot tell");
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+        // The same with a record that shows only a tool's result under that id.
+        let h = home("tm-inside-tool");
+        marker::close_turn(&h, &sid);
+        let result = J::Arr(vec![J::Obj(vec![("type".into(), s("tool_result")), ("content".into(), ours())])]);
+        write_record(&[record_prompt(TURN, &result)]);
+        note_watchers_line(&h, Some(&sid));
+        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours()), Some(&s(TURN))));
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+    }
+
+    #[test]
+    fn an_interrupted_line_turn_leaves_nothing_for_the_turns_after_it() {
+        // The line's turn is interrupted and its end never comes. The next turn begins without
+        // the prompt hook and ends: it names its own turn, so the old mark asks nothing.
+        let h = home("tm-interrupted");
+        woken(&h);
+        write_record(&[record_prompt(TURN, &ours()), record_prompt(OTHER_TURN, &s(TYPED))]);
+        let record = record_path();
+        assert!(!asks(&turn_end(&ended_as(Some(OTHER_TURN), Some(&record)), &env(&h), DESKTOP, js::now_ms())));
+        // If the interrupted turn does end, it is the line's own and asks as before.
+        let h = home("tm-interrupted-ends");
+        woken(&h);
+        assert!(asks(&turn_end(&ended_as(Some(TURN), Some(&record)), &env(&h), DESKTOP, js::now_ms())));
+    }
+
+    #[test]
+    fn two_notices_in_a_row_ask_at_most_once_and_only_for_the_turn_the_first_opened() {
+        let sid = s("s-end");
+        // The second arrives inside the first's turn, with the hook: a turn is under way, no ask.
+        let h = home("tm-two-inside");
+        woken(&h);
+        note_watchers_line(&h, Some(&sid));
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours()), Some(&s(TURN))));
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+        // The first's turn began without the hook; the second, inside it, with the hook, marks.
+        // The record shows our notice opened the turn, so the one ask is right, and made once.
+        let h = home("tm-two-unseen-first");
+        marker::close_turn(&h, &sid);
+        write_record(&[record_prompt(TURN, &ours())]);
+        note_watchers_line(&h, Some(&sid));
+        assert!(note_prompt_turn(&h, Some(&sid), Some(&ours()), Some(&s(TURN))));
+        assert!(asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())), "once");
+        // Each opens its own turn: each turn's end asks for itself, once.
+        let h = home("tm-two-turns");
+        for _ in 0..2 {
+            woken(&h);
+            assert!(asks(&end_turn(&h)));
+        }
+    }
+
+    #[test]
+    fn a_host_that_names_no_turn_never_gets_the_ask() {
+        let sid = s("s-end");
+        // No id at the prompt: no mark, so no ask.
+        let h = home("tm-noid-prompt");
+        marker::close_turn(&h, &sid);
+        note_watchers_line(&h, Some(&sid));
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours()), None));
+        assert!(!note_prompt_turn(&h, Some(&sid), Some(&ours()), Some(&s(""))));
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+        // No id at the turn end, or no record, or a record that cannot be read: no ask, mark spent.
+        let record = record_path();
+        let missing = js::join(&[&h, "no-such-record.jsonl"]);
+        for (turn, rec) in [(None, Some(record.as_str())), (Some(TURN), None), (Some(TURN), Some(missing.as_str())), (Some(""), Some(record.as_str()))] {
+            let h = home("tm-noid-end");
+            woken(&h);
+            assert!(!asks(&turn_end(&ended_as(turn, rec), &env(&h), DESKTOP, js::now_ms())), "{turn:?} {rec:?}");
+            assert!(!std::path::Path::new(&marker::wake_path(&h, &sid)).exists());
+        }
+        // A mark an older copy left, naming no turn, asks nothing.
+        let h = home("tm-old-mark");
+        woken(&h);
+        std::fs::write(marker::wake_path(&h, &sid), "").unwrap();
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+    }
+
+    #[test]
+    fn the_record_is_read_as_the_host_keeps_it() {
+        // Text parts, as some prompts are kept, count; the first prompt under the id decides.
+        let h = home("tm-parts");
+        woken(&h);
+        let parts = J::Arr(vec![J::Obj(vec![("type".into(), s("text")), ("text".into(), ours())])]);
+        write_record(&["{not json".into(), record_prompt(OTHER_TURN, &ours()), record_prompt(TURN, &parts), record_prompt(TURN, &s(TYPED))]);
+        assert!(asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+        let h = home("tm-first-decides");
+        woken(&h);
+        write_record(&[record_prompt(TURN, &s(TYPED)), record_prompt(TURN, &ours())]);
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+        // A failed watcher's notice opening the turn is not the watcher's own.
+        let h = home("tm-failed");
+        woken(&h);
+        write_record(&[record_prompt(TURN, &s(&notice("bf1", "Background command \"Designless Agent\" failed with exit code 144")))]);
+        assert!(!asks(&turn_end(&ended(""), &env(&h), DESKTOP, js::now_ms())));
+    }
+
+    #[test]
+    fn the_record_is_read_only_at_its_end_and_never_more_than_the_window() {
+        let dir = home("tm-window");
+        let path = js::join(&[&dir, "record.jsonl"]);
+        let pad_in = |turn: &str, n: usize| format!("{{\"type\":\"assistant\",\"promptId\":\"{turn}\",\"pad\":\"{}\"}}", "x".repeat(n));
+        let pad = |n: usize| pad_in(OTHER_TURN, n);
+        let rec = s(&path);
+        // Larger than the window, the notice's turn at the end: found.
+        let body = [pad(3000), pad(3000), record_prompt(TURN, &ours())].join("\n") + "\n";
+        std::fs::write(&path, &body).unwrap();
+        assert!(body.len() > 4096);
+        assert!(opened_by_the_watcher_within(Some(&rec), TURN, 4096));
+        // Never more than the window is read.
+        let (tail, whole) = record_tail(&path, 4096).unwrap();
+        assert!(tail.len() <= 4096 && !whole);
+        let big = js::join(&[&dir, "big.jsonl"]);
+        std::fs::write(&big, vec![b'a'; 3 * 1024 * 1024]).unwrap();
+        assert!(record_tail(&big, 1024).is_none(), "no whole line in the window: nothing to read");
+        std::fs::write(&big, b"a\n".repeat(1024 * 1024)).unwrap();
+        assert!(record_tail(&big, 1024).is_some_and(|(t, _)| t.len() <= 1024));
+        const { assert!(RECORD_WINDOW <= 16 * 1024 * 1024, "the turn end's read stays bounded") };
+        let src = include_str!("events.rs");
+        let body_src = &src[src.find("fn opened_by_the_watcher_within(").unwrap()..src.find("/// The words of a prompt as the record keeps them").unwrap()];
+        assert!(!body_src.contains("read_to_string") && !body_src.contains("fs::read("), "no whole-record read");
+        // The turn began before the window: quiet, even though a later line of it is our notice.
+        let body = [pad(3000), record_prompt(TURN, &s(TYPED)), pad_in(TURN, 5000), record_prompt(TURN, &ours())].join("\n") + "\n";
+        std::fs::write(&path, &body).unwrap();
+        assert!(!opened_by_the_watcher_within(Some(&rec), TURN, 4096));
+        // The window starts mid-letter: the broken first line is cut away, the rest is read.
+        let wide = format!("{{\"type\":\"assistant\",\"promptId\":\"{OTHER_TURN}\",\"pad\":\"{}\"}}", "é".repeat(3000));
+        let body = [wide, record_prompt(TURN, &ours())].join("\n") + "\n";
+        std::fs::write(&path, &body).unwrap();
+        let n = record_prompt(TURN, &ours()).len() as u64 + 1;
+        for extra in [101, 102, 103] {
+            let (tail, _) = record_tail(&path, n + extra).unwrap();
+            assert_eq!(tail, (record_prompt(TURN, &ours()) + "\n").into_bytes());
+        }
+        // One bad byte in an earlier line, and a last line cut mid-letter: each passed over alone.
+        let mut bad = pad(10).into_bytes();
+        bad[30] = 0xff;
+        let mut bytes = (pad(10) + "\n" + &pad(10) + "\n").into_bytes();
+        bytes.extend(bad);
+        bytes.push(b'\n');
+        bytes.extend((record_prompt(TURN, &ours()) + "\n").into_bytes());
+        bytes.extend("{\"type\":\"user\",\"promptId\":\"x\",\"t\":\"é".as_bytes());
+        bytes.pop();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(opened_by_the_watcher_within(Some(&rec), TURN, RECORD_WINDOW));
+        assert!(opened_by_the_watcher_within(Some(&rec), TURN, bytes.len() as u64 - 10), "the window starts inside the first line");
     }
 }

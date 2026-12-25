@@ -128,10 +128,26 @@ pub fn wake_path(home: &str, session: &J) -> String {
     js::join(&[&watch_dir(home), &format!("{}.wake", sanitize_id(&js::to_string(Some(session))))])
 }
 
-/// The turn a watcher's line started is under way. A watcher that starts
-/// answers it, and the turn's end takes it.
-pub fn note_wake(home: &str, session: &J) -> bool {
-    js::truthy(Some(session)) && std::fs::create_dir_all(watch_dir(home)).is_ok() && std::fs::write(wake_path(home, session), "").is_ok()
+/// The turn a watcher's line started is under way, named by the host's own
+/// id for that turn. A watcher that starts answers it, and the turn's end
+/// takes it.
+pub fn note_wake(home: &str, session: &J, turn: &str) -> bool {
+    js::truthy(Some(session))
+        && !turn.is_empty()
+        && std::fs::create_dir_all(watch_dir(home)).is_ok()
+        && std::fs::write(wake_path(home, session), turn).is_ok()
+}
+
+/// Take the mark and the turn it names. Some for exactly one caller, and only
+/// when the mark names a turn.
+pub fn take_wake_turn(home: &str, session: &J) -> Option<String> {
+    if !js::truthy(Some(session)) {
+        return None;
+    }
+    let path = wake_path(home, session);
+    let turn = std::fs::read_to_string(&path).ok();
+    std::fs::remove_file(&path).ok()?;
+    turn.filter(|t| !t.is_empty())
 }
 
 /// Take the mark, if there is one. True for exactly one caller.
@@ -319,12 +335,20 @@ mod tests {
         let h = scratch_home("w");
         let s = sid("s-w");
         assert!(!take_wake(&h, &s), "no mark until a turn the watcher's line started");
-        assert!(note_wake(&h, &s));
-        assert!(take_wake(&h, &s), "the turn's end takes it");
+        assert!(note_wake(&h, &s, "p-1"));
+        assert!(take_wake(&h, &s), "a starting watcher takes it");
         assert!(!take_wake(&h, &s), "exactly once");
-        assert!(note_wake(&h, &s));
-        assert!(take_wake(&h, &s) && !std::path::Path::new(&wake_path(&h, &s)).exists());
-        assert!(!note_wake(&h, &J::Str(String::new())), "no session, no mark");
+        assert!(note_wake(&h, &s, "p-1"));
+        assert_eq!(take_wake_turn(&h, &s).as_deref(), Some("p-1"), "the turn's end takes it, with the turn it names");
+        assert_eq!(take_wake_turn(&h, &s), None, "exactly once");
+        assert!(!std::path::Path::new(&wake_path(&h, &s)).exists());
+        assert!(!note_wake(&h, &J::Str(String::new()), "p-1"), "no session, no mark");
+        assert!(!note_wake(&h, &s, ""), "no turn named, no mark");
+        assert!(!std::path::Path::new(&wake_path(&h, &s)).exists());
+        // A mark naming no turn (an older copy's) is taken and names nothing.
+        std::fs::write(wake_path(&h, &s), "").unwrap();
+        assert_eq!(take_wake_turn(&h, &s), None);
+        assert!(!std::path::Path::new(&wake_path(&h, &s)).exists());
         assert!(wake_path(&h, &s).ends_with("s-w.wake") && wake_path(&h, &s).starts_with(&watch_dir(&h)));
     }
 
